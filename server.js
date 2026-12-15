@@ -16,8 +16,14 @@ app.use((req, res, next) => {
 const PORT = process.env.PORT || 3000;
 const GLOBAL_WEBHOOK_SECRET = (process.env.WEBHOOK_SECRET || "").trim();
 const ADMIN_PASSKEY = (process.env.ADMIN_PASSKEY || "").trim();
-const MERCHANT_AUTH_SECRET = (process.env.MERCHANT_AUTH_SECRET || "novopay_merchant_session_secret").trim();
+const MERCHANT_AUTH_SECRET = (
+  process.env.MERCHANT_AUTH_SECRET || "novopay_merchant_session_secret"
+).trim();
 const STORE_FILE = path.resolve("./webhook-store.json");
+
+function hashPassword(plain) {
+  return crypto.createHash("sha256").update(String(plain)).digest("hex");
+}
 
 const defaultMerchant = {
   merchant_id: "MERCH_DEFAULT",
@@ -42,22 +48,24 @@ const state = {
   webhookLogs: []
 };
 
-function hashPassword(plain) {
-  return crypto.createHash("sha256").update(String(plain)).digest("hex");
-}
-
 function createMerchantToken(merchantId) {
   const payload = Buffer.from(
     JSON.stringify({ mid: merchantId, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 })
   ).toString("base64url");
-  const sig = crypto.createHmac("sha256", MERCHANT_AUTH_SECRET).update(payload).digest("base64url");
+  const sig = crypto
+    .createHmac("sha256", MERCHANT_AUTH_SECRET)
+    .update(payload)
+    .digest("base64url");
   return `${payload}.${sig}`;
 }
 
 function verifyMerchantToken(token) {
   if (!token || !token.includes(".")) return null;
   const [payload, sig] = token.split(".");
-  const expected = crypto.createHmac("sha256", MERCHANT_AUTH_SECRET).update(payload).digest("base64url");
+  const expected = crypto
+    .createHmac("sha256", MERCHANT_AUTH_SECRET)
+    .update(payload)
+    .digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
@@ -187,6 +195,14 @@ function verifySignatureWithSecret(payload, secret) {
     .update(baseString)
     .digest("hex");
 
+  console.log("Verify debug:", {
+    baseString,
+    receivedSign: payload.sign,
+    expectedHex,
+    secretLen: secret.length,
+    secretPrefix: secret.slice(0, 6)
+  });
+
   const actualBuf = Buffer.from(payload.sign.trim(), "utf8");
   const expectedBuf = Buffer.from(expectedHex, "utf8");
   if (actualBuf.length !== expectedBuf.length) {
@@ -199,7 +215,9 @@ function verifySignatureWithSecret(payload, secret) {
 
 function findMatchingMerchant(payload, req) {
   const apiKeyHeader = String(req.headers["x-api-key"] || "").trim();
-  const merchantIdInput = String(payload?.merchant_id || "").trim();
+  const explicitMerchantId = String(
+    payload?.merchant_id || req.query?.merchant_id || ""
+  ).trim();
 
   if (apiKeyHeader) {
     for (const m of state.merchants.values()) {
@@ -207,8 +225,14 @@ function findMatchingMerchant(payload, req) {
     }
   }
 
-  if (merchantIdInput && state.merchants.has(merchantIdInput)) {
-    return state.merchants.get(merchantIdInput);
+  if (explicitMerchantId && state.merchants.has(explicitMerchantId)) {
+    const targetMerchant = state.merchants.get(explicitMerchantId);
+    const secretToCheck = targetMerchant.webhook_secret || GLOBAL_WEBHOOK_SECRET;
+    if (!secretToCheck) return targetMerchant;
+
+    const check = verifySignatureWithSecret(payload, secretToCheck);
+    if (check.valid) return targetMerchant;
+    return null;
   }
 
   const candidateSecrets = [];
@@ -284,7 +308,11 @@ function creditOrderIfPaid(orderRecord, merchant) {
     return { newlyCredited: true, amount: numericAmount, netCredit, feeAmount };
   }
   orderRecord.credited = state.creditedOrders.has(orderRecord.order_id);
-  return { newlyCredited: false, amount: numericAmount, netCredit: Number(orderRecord.net_credited || 0) };
+  return {
+    newlyCredited: false,
+    amount: numericAmount,
+    netCredit: Number(orderRecord.net_credited || 0)
+  };
 }
 
 async function forwardMerchantCallback(merchant, orderRecord) {
@@ -316,7 +344,7 @@ async function forwardMerchantCallback(merchant, orderRecord) {
 }
 
 app.post("/webhooks/novapay", async (req, res) => {
-  console.log("Incoming webhook body:", JSON.stringify(req.body));
+  console.log("Incoming webhook body:", JSON.stringify(req.body), "query:", JSON.stringify(req.query));
 
   const matchedMerchant = findMatchingMerchant(req.body, req);
   const hasAnySecretConfigured =
@@ -363,6 +391,22 @@ app.post("/webhooks/novapay", async (req, res) => {
   };
 
   const creditResult = creditOrderIfPaid(record, merchant);
+  if (creditResult.newlyCredited) {
+    console.log("Order credited:", {
+      order_id,
+      merchant_id: merchant.merchant_id,
+      numericAmount: creditResult.amount,
+      netCredit: creditResult.netCredit,
+      merchantBalance: merchant.balance
+    });
+  } else {
+    console.log("Order received (not newly credited):", {
+      order_id,
+      status: record.status,
+      alreadyCredited: record.credited
+    });
+  }
+
   state.orders.set(order_id, record);
   saveStore();
 
@@ -444,7 +488,10 @@ app.post("/api/merchant/withdrawals", requireMerchant, (req, res) => {
     return res.status(400).json({ ok: false, error: "Enter a valid INR withdrawal amount" });
   }
   if (!["TRC20", "BEP20", "ERC20", "POLYGON"].includes(network)) {
-    return res.status(400).json({ ok: false, error: "Select a supported network (TRC20, BEP20, ERC20, POLYGON)" });
+    return res.status(400).json({
+      ok: false,
+      error: "Select a supported network (TRC20, BEP20, ERC20, POLYGON)"
+    });
   }
   if (!usdtAddress || usdtAddress.length < 15) {
     return res.status(400).json({ ok: false, error: "Enter a valid USDT wallet address" });
@@ -541,7 +588,8 @@ app.post("/api/admin/merchants", requireAdmin, (req, res) => {
   try {
     const name = String(req.body?.name || "").trim();
     const loginId = String(req.body?.login_id || "").trim().toLowerCase();
-    const password = String(req.body?.password || "").trim() || crypto.randomBytes(6).toString("hex");
+    const password =
+      String(req.body?.password || "").trim() || crypto.randomBytes(6).toString("hex");
     const feePercent = Number(req.body?.fee_percent || 0);
     const webhookSecret =
       String(req.body?.webhook_secret || "").trim() ||
