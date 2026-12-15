@@ -19,6 +19,11 @@ let confirmedBalance = 1000;
 
 function verifySignature(payload, secret) {
   if (!payload || typeof payload.sign !== "string" || !secret) {
+    console.log("Verify debug: missing payload, sign, or secret", {
+      hasPayload: Boolean(payload),
+      hasSign: typeof payload?.sign === "string",
+      hasSecret: Boolean(secret)
+    });
     return false;
   }
 
@@ -37,6 +42,14 @@ function verifySignature(payload, secret) {
     .createHmac("sha256", secret)
     .update(baseString)
     .digest("hex");
+
+  console.log("Verify debug:", {
+    baseString,
+    receivedSign: payload.sign,
+    expectedHex,
+    secretLen: secret.length,
+    secretPrefix: secret.slice(0, 6)
+  });
 
   const actualBuf = Buffer.from(payload.sign, "utf8");
   const expectedBuf = Buffer.from(expectedHex, "utf8");
@@ -65,7 +78,11 @@ app.post("/webhooks/novapay", (req, res) => {
     confirmedBalance = Number((confirmedBalance + numericAmount).toFixed(2));
     console.log("Order credited:", { order_id, numericAmount, confirmedBalance });
   } else {
-    console.log("Order received (not newly credited):", { order_id, status, alreadyCredited: creditedOrders.has(order_id) });
+    console.log("Order received (not newly credited):", {
+      order_id,
+      status,
+      alreadyCredited: creditedOrders.has(order_id)
+    });
   }
 
   const record = {
