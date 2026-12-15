@@ -46,12 +46,16 @@ function verifySignature(payload, secret) {
 }
 
 app.post("/webhooks/novapay", (req, res) => {
+  console.log("Incoming webhook body:", JSON.stringify(req.body));
+
   if (WEBHOOK_SECRET && !verifySignature(req.body, WEBHOOK_SECRET)) {
+    console.log("Signature verification failed");
     return res.status(401).json({ ok: false, error: "Invalid webhook signature" });
   }
 
   const { order_id, merchant_order_id, status, amount, utr } = req.body || {};
   if (!order_id) {
+    console.log("Missing order_id in webhook payload");
     return res.status(400).json({ ok: false, error: "Missing order_id" });
   }
 
@@ -59,6 +63,9 @@ app.post("/webhooks/novapay", (req, res) => {
   if (status === "PAID" && !creditedOrders.has(order_id)) {
     creditedOrders.add(order_id);
     confirmedBalance = Number((confirmedBalance + numericAmount).toFixed(2));
+    console.log("Order credited:", { order_id, numericAmount, confirmedBalance });
+  } else {
+    console.log("Order received (not newly credited):", { order_id, status, alreadyCredited: creditedOrders.has(order_id) });
   }
 
   const record = {
@@ -85,7 +92,7 @@ app.get("/api/order-status/:orderId", (req, res) => {
 });
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true });
+  res.json({ ok: true, hasSecret: Boolean(WEBHOOK_SECRET) });
 });
 
 app.listen(PORT, () => {
