@@ -11,17 +11,17 @@ app.use((req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
-const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "";
+const WEBHOOK_SECRET = (process.env.WEBHOOK_SECRET || "").trim();
 
 const ordersById = new Map();
 const creditedOrders = new Set();
 let confirmedBalance = 1000;
 
 function verifySignature(payload, secret) {
-  if (!payload || typeof payload.sign !== "string" || !secret) {
+  if (!payload || typeof payload.sign !== "string" || !payload.sign.trim() || !secret) {
     console.log("Verify debug: missing payload, sign, or secret", {
       hasPayload: Boolean(payload),
-      hasSign: typeof payload?.sign === "string",
+      hasSign: typeof payload?.sign === "string" && Boolean(payload.sign.trim()),
       hasSecret: Boolean(secret)
     });
     return false;
@@ -51,7 +51,7 @@ function verifySignature(payload, secret) {
     secretPrefix: secret.slice(0, 6)
   });
 
-  const actualBuf = Buffer.from(payload.sign, "utf8");
+  const actualBuf = Buffer.from(payload.sign.trim(), "utf8");
   const expectedBuf = Buffer.from(expectedHex, "utf8");
   if (actualBuf.length !== expectedBuf.length) return false;
 
