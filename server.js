@@ -195,14 +195,6 @@ function verifySignatureWithSecret(payload, secret) {
     .update(baseString)
     .digest("hex");
 
-  console.log("Verify debug:", {
-    baseString,
-    receivedSign: payload.sign,
-    expectedHex,
-    secretLen: secret.length,
-    secretPrefix: secret.slice(0, 6)
-  });
-
   const actualBuf = Buffer.from(payload.sign.trim(), "utf8");
   const expectedBuf = Buffer.from(expectedHex, "utf8");
   if (actualBuf.length !== expectedBuf.length) {
@@ -384,6 +376,7 @@ app.post("/webhooks/novapay", async (req, res) => {
     status: status || existing?.status || "UNKNOWN",
     amount: Number.isFinite(numericAmount) ? numericAmount : Number(existing?.amount || 0),
     utr: utr || existing?.utr || "",
+    submitted_utr: existing?.submitted_utr || "",
     credited: state.creditedOrders.has(order_id),
     created_at: existing?.created_at || new Date().toISOString(),
     updated_at: new Date().toISOString(),
@@ -391,22 +384,6 @@ app.post("/webhooks/novapay", async (req, res) => {
   };
 
   const creditResult = creditOrderIfPaid(record, merchant);
-  if (creditResult.newlyCredited) {
-    console.log("Order credited:", {
-      order_id,
-      merchant_id: merchant.merchant_id,
-      numericAmount: creditResult.amount,
-      netCredit: creditResult.netCredit,
-      merchantBalance: merchant.balance
-    });
-  } else {
-    console.log("Order received (not newly credited):", {
-      order_id,
-      status: record.status,
-      alreadyCredited: record.credited
-    });
-  }
-
   state.orders.set(order_id, record);
   saveStore();
 
@@ -429,6 +406,36 @@ app.post("/webhooks/novapay", async (req, res) => {
     merchant_balance: merchant.balance,
     forward: forwardResult
   });
+});
+
+// Optional UTR submission endpoint (does not block checkout if left empty)
+app.post("/api/orders/:orderId/utr", (req, res) => {
+  const orderId = String(req.params.orderId || "").trim();
+  const utr = String(req.body?.utr || "").trim();
+  if (!orderId) {
+    return res.status(400).json({ ok: false, error: "Order ID required" });
+  }
+  if (!utr) {
+    return res.json({ ok: true, skipped: true, message: "UTR is optional" });
+  }
+
+  const order = state.orders.get(orderId);
+  if (order) {
+    order.submitted_utr = utr;
+    if (!order.utr) order.utr = utr;
+    order.updated_at = new Date().toISOString();
+    state.orders.set(orderId, order);
+  }
+
+  recordWebhookLog({
+    type: "optional_utr_submitted",
+    status: 200,
+    ok: true,
+    order_id: orderId,
+    utr
+  });
+
+  return res.json({ ok: true, order_id: orderId, utr });
 });
 
 // Merchant Login & Portal APIs
