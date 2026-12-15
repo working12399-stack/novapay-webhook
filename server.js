@@ -20,7 +20,7 @@ const STORE_FILE = path.resolve("./webhook-store.json");
 
 const defaultMerchant = {
   merchant_id: "MERCH_DEFAULT",
-  name: "Default Store",
+  name: "Default Game Server",
   api_key: process.env.MERCHANT_API_KEY || "np_live_default_key_12345",
   webhook_secret: GLOBAL_WEBHOOK_SECRET || "default_secret_change_me",
   callback_url: (process.env.MERCHANT_CALLBACK_URL || "").trim(),
@@ -734,13 +734,17 @@ app.get("/admin", (_req, res) => {
     }
 
     function escapeHtml(s) {
-      return String(s ?? "").replace(/[&<>"']/g, c => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-      }[c]));
+      const q = String.fromCharCode(39);
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .split(q).join("&#39;");
     }
 
     function escapeAttr(s) {
-      return String(s ?? "").replace(/['"\\]/g, "");
+      return String(s ?? "").split("'").join("").split('"').join("");
     }
 
     document.getElementById("refreshBtn").addEventListener("click", refreshAll);
