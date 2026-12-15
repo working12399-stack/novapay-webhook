@@ -15,7 +15,7 @@ app.use((req, res, next) => {
 
 const PORT = process.env.PORT || 3000;
 const GLOBAL_WEBHOOK_SECRET = (process.env.WEBHOOK_SECRET || "").trim();
-const ADMIN_PASSKEY = (process.env.ADMIN_PASSKEY || "").trim(); // Optional: if set, requires x-admin-key or ?key=
+const ADMIN_PASSKEY = (process.env.ADMIN_PASSKEY || "").trim();
 const STORE_FILE = path.resolve("./webhook-store.json");
 
 const defaultMerchant = {
@@ -326,7 +326,6 @@ app.post("/webhooks/novapay", async (req, res) => {
   });
 });
 
-// Admin & Merchant API endpoints
 app.get("/api/admin/overview", requireAdmin, (_req, res) => {
   const merchantsList = Array.from(state.merchants.values());
   const ordersList = Array.from(state.orders.values()).sort(
@@ -359,31 +358,46 @@ app.get("/api/admin/overview", requireAdmin, (_req, res) => {
 });
 
 app.post("/api/admin/merchants", requireAdmin, (req, res) => {
-  const name = String(req.body?.name || "").trim();
-  const webhookSecret =
-    String(req.body?.webhook_secret || "").trim() || GLOBAL_WEBHOOK_SECRET || crypto.randomBytes(16).toString("hex");
-  const callbackUrl = String(req.body?.callback_url || "").trim();
-  const initialBalance = Number(req.body?.balance || 0);
+  try {
+    const name = String(req.body?.name || "").trim();
+    const webhookSecret =
+      String(req.body?.webhook_secret || "").trim() ||
+      GLOBAL_WEBHOOK_SECRET ||
+      crypto.randomBytes(16).toString("hex");
+    const callbackUrl = String(req.body?.callback_url || "").trim();
+    const rawBalance = req.body?.balance;
+    const parsedBalance =
+      rawBalance === "" || rawBalance === undefined || rawBalance === null
+        ? 0
+        : Number(rawBalance);
 
-  if (!name) {
-    return res.status(400).json({ ok: false, error: "Merchant name is required" });
+    if (!name) {
+      return res.status(400).json({ ok: false, error: "Merchant name is required" });
+    }
+
+    if (!Number.isFinite(parsedBalance)) {
+      return res.status(400).json({ ok: false, error: "Initial balance must be a valid number" });
+    }
+
+    const merchantId = `MERCH_${Date.now().toString(36).toUpperCase()}`;
+    const merchant = {
+      merchant_id: merchantId,
+      name,
+      api_key: `np_live_${crypto.randomBytes(12).toString("hex")}`,
+      webhook_secret: webhookSecret,
+      callback_url: callbackUrl,
+      balance: Number(parsedBalance.toFixed(2)),
+      active: true,
+      created_at: new Date().toISOString()
+    };
+
+    state.merchants.set(merchantId, merchant);
+    saveStore();
+    return res.status(200).json({ ok: true, merchant });
+  } catch (err) {
+    console.error("Create merchant error:", err);
+    return res.status(500).json({ ok: false, error: err.message || "Failed to create merchant" });
   }
-
-  const merchantId = `MERCH_${Date.now().toString(36).toUpperCase()}`;
-  const merchant = {
-    merchant_id: merchantId,
-    name,
-    api_key: `np_live_${crypto.randomBytes(12).toString("hex")}`,
-    webhook_secret: webhookSecret,
-    callback_url: callbackUrl,
-    balance: Number.isFinite(initialBalance) ? Number(initialBalance.toFixed(2)) : 0,
-    active: true,
-    created_at: new Date().toISOString()
-  };
-
-  state.merchants.set(merchantId, merchant);
-  saveStore();
-  return res.json({ ok: true, merchant });
 });
 
 app.post("/api/admin/orders/:orderId/settle", requireAdmin, async (req, res) => {
@@ -481,6 +495,7 @@ app.get("/admin", (_req, res) => {
     h2 { margin: 0 0 12px; font-size: 15px; color: #fff; }
     input { width: 100%; padding: 9px 11px; margin-bottom: 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 13px; }
     button { padding: 8px 12px; border: 0; border-radius: 8px; background: #16a34a; color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
     button.secondary { background: #2563eb; }
     button.ghost { background: #334155; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -501,7 +516,7 @@ app.get("/admin", (_req, res) => {
     <h1>NovoPay Merchant &amp; Admin Panel</h1>
     <div style="display:flex; gap:8px; align-items:center;">
       <input id="adminKeyInput" type="password" placeholder="Admin Passkey (if set)" style="width:180px; margin:0;" />
-      <button class="ghost" onclick="refreshAll()">Refresh</button>
+      <button id="refreshBtn" type="button" class="ghost">Refresh</button>
     </div>
   </header>
 
@@ -520,7 +535,7 @@ app.get("/admin", (_req, res) => {
         <input id="mSecret" type="text" placeholder="Webhook Secret (leave blank to use default)" />
         <input id="mCallback" type="text" placeholder="Optional Merchant Callback URL (https://...)" />
         <input id="mBalance" type="number" step="0.01" placeholder="Initial Balance (e.g. 0)" />
-        <button onclick="createMerchant()">+ Add Merchant</button>
+        <button id="addMerchantBtn" type="button">+ Add Merchant</button>
         <div id="mMsg" class="mono" style="margin-top:8px; color:#4ade80;"></div>
       </div>
 
@@ -540,7 +555,7 @@ app.get("/admin", (_req, res) => {
     <div class="card" style="margin-bottom:20px;">
       <h2>Orders &amp; Settlements</h2>
       <div class="toolbar">
-        <input id="orderSearch" type="text" placeholder="Search Order ID, UTR, or Merchant..." oninput="renderOrders()" />
+        <input id="orderSearch" type="text" placeholder="Search Order ID, UTR, or Merchant..." />
       </div>
       <div class="table-wrap">
         <table>
@@ -636,8 +651,8 @@ app.get("/admin", (_req, res) => {
               \${o.credited ? "<br><span style='font-size:11px;color:#4ade80;'>Credited</span>" : ""}
             </td>
             <td>
-              \${!isPaid ? \`<button onclick="settleOrder('\${escapeAttr(o.order_id)}')">Mark PAID &amp; Credit</button>\` : ""}
-              <button class="secondary" onclick="replayOrder('\${escapeAttr(o.order_id)}')">Replay Webhook</button>
+              \${!isPaid ? \`<button type="button" data-action="settle" data-order="\${escapeAttr(o.order_id)}">Mark PAID &amp; Credit</button>\` : ""}
+              <button type="button" class="secondary" data-action="replay" data-order="\${escapeAttr(o.order_id)}">Replay Webhook</button>
             </td>
           </tr>
         \`;
@@ -645,25 +660,59 @@ app.get("/admin", (_req, res) => {
     }
 
     async function createMerchant() {
-      const name = document.getElementById("mName").value.trim();
-      const webhook_secret = document.getElementById("mSecret").value.trim();
-      const callback_url = document.getElementById("mCallback").value.trim();
-      const balance = document.getElementById("mBalance").value;
+      const nameEl = document.getElementById("mName");
+      const secretEl = document.getElementById("mSecret");
+      const callbackEl = document.getElementById("mCallback");
+      const balanceEl = document.getElementById("mBalance");
       const msgEl = document.getElementById("mMsg");
+      const addBtn = document.getElementById("addMerchantBtn");
 
-      const res = await fetch("/api/admin/merchants", {
-        method: "POST",
-        headers: getHeaders(),
-        body: JSON.stringify({ name, webhook_secret, callback_url, balance })
-      });
-      const data = await res.json();
-      if (res.ok && data.ok) {
-        msgEl.textContent = "Created " + data.merchant.merchant_id;
-        document.getElementById("mName").value = "";
-        refreshAll();
-      } else {
+      const name = (nameEl?.value || "").trim();
+      const webhook_secret = (secretEl?.value || "").trim();
+      const callback_url = (callbackEl?.value || "").trim();
+      const balance = (balanceEl?.value || "").trim();
+
+      if (!name) {
         msgEl.style.color = "#f87171";
-        msgEl.textContent = data.error || "Failed to create merchant";
+        msgEl.textContent = "Please enter a merchant name.";
+        return;
+      }
+
+      addBtn.disabled = true;
+      msgEl.style.color = "#94a3b8";
+      msgEl.textContent = "Creating merchant...";
+
+      try {
+        const res = await fetch("/api/admin/merchants", {
+          method: "POST",
+          headers: getHeaders(),
+          body: JSON.stringify({ name, webhook_secret, callback_url, balance })
+        });
+        const text = await res.text();
+        let data = {};
+        try {
+          data = JSON.parse(text);
+        } catch (_) {
+          data = { ok: false, error: text || ("HTTP " + res.status) };
+        }
+
+        if (res.ok && data.ok) {
+          msgEl.style.color = "#4ade80";
+          msgEl.textContent = "Created " + data.merchant.merchant_id + " (" + data.merchant.name + ")";
+          nameEl.value = "";
+          secretEl.value = "";
+          callbackEl.value = "";
+          balanceEl.value = "";
+          refreshAll();
+        } else {
+          msgEl.style.color = "#f87171";
+          msgEl.textContent = "Error (" + res.status + "): " + (data.error || "Failed to create merchant");
+        }
+      } catch (err) {
+        msgEl.style.color = "#f87171";
+        msgEl.textContent = "Network error: " + (err && err.message ? err.message : String(err));
+      } finally {
+        addBtn.disabled = false;
       }
     }
 
@@ -693,6 +742,18 @@ app.get("/admin", (_req, res) => {
     function escapeAttr(s) {
       return String(s ?? "").replace(/['"\\]/g, "");
     }
+
+    document.getElementById("refreshBtn").addEventListener("click", refreshAll);
+    document.getElementById("addMerchantBtn").addEventListener("click", createMerchant);
+    document.getElementById("orderSearch").addEventListener("input", renderOrders);
+    document.getElementById("ordersBody").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn) return;
+      const orderId = btn.getAttribute("data-order");
+      if (!orderId) return;
+      if (btn.getAttribute("data-action") === "settle") settleOrder(orderId);
+      if (btn.getAttribute("data-action") === "replay") replayOrder(orderId);
+    });
 
     refreshAll();
     setInterval(refreshAll, 10000);
