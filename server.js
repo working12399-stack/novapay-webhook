@@ -108,8 +108,699 @@ function createMerchantToken(merchantId) {
     .createHmac("sha256", MERCHANT_AUTH_SECRET)
     .update(payload)
     .digest("base64url");
-  return `${payload}.${sig}`; }  function verifyMerchantToken(token) { if (!token \vert{}\vert{} !token.includes(".")) return null; const [payload, sig] = token.split("."); const expected = crypto .createHmac("sha256", MERCHANT_AUTH_SECRET) .update(payload) .digest("base64url"); const a = Buffer.from(sig); const b = Buffer.from(expected); if (a.length !== b.length \vert{}\vert{} !crypto.timingSafeEqual(a, b)) return null; try { const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); if (!parsed.mid \vert{}\vert{} Date.now() > Number(parsed.exp \vert{}\vert{} 0)) return null; return parsed.mid; } catch { return null; } }  function sanitizeMerchantForAdmin(m) { const { password_hash, ...safe } = m; return safe; }  function sanitizeMerchantForSelf(m) { const { password_hash, webhook_secret, ...safe } = m; return safe; }  function normalizeSlots(rawSlots) { const base = createDefaultSlots(); if (!Array.isArray(rawSlots)) return base; return base.map((def, idx) => { const found = rawSlots.find((s) => s && s.slot_id === def.slot_id) \vert{}\vert{} rawSlots[idx]; if (!found) return def; const upi = String(found.upi_id \vert{}\vert{} "").trim(); const qrUrl = String(found.qr_url \vert{}\vert{} "").trim(); const type = ["DYNAMIC_QR", "INTENT_QR", "STATIC_QR"].includes( String(found.type \vert{}\vert{} "").toUpperCase() ) ? String(found.type).toUpperCase() : def.type; return { slot_id: def.slot_id, label: String(found.label \vert{}\vert{} def.label).trim() \vert{}\vert{} def.label, type, upi_id: upi, qr_url: qrUrl, active: Boolean(found.active) && Boolean(upi \vert{}\vert{} qrUrl) }; }); }  function loadStore() { try { if (!fs.existsSync(STORE_FILE)) { state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant }); saveStore(); return; } const raw = JSON.parse(fs.readFileSync(STORE_FILE, "utf8")); if (raw && typeof raw === "object") { if (Number(raw.usdtRate) > 0) state.usdtRate = Number(raw.usdtRate); state.paymentSlots = normalizeSlots(raw.paymentSlots);  if (Array.isArray(raw.merchants) && raw.merchants.length > 0) { for (const m of raw.merchants) { if (m && m.merchant_id) { state.merchants.set(m.merchant_id, { ...m, login_id: m.login_id \vert{}\vert{} m.merchant_id.toLowerCase(), password_hash: m.password_hash \vert{}\vert{} hashPassword("merchant123"), payment_mode: m.payment_mode \vert{}\vert{} "ROTATE_ALL", fee_percent: Number(m.fee_percent \vert{}\vert{} 0), balance: Number(m.balance \vert{}\vert{} 0) }); } } } else { state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant }); }  if (Array.isArray(raw.orders)) { for (const o of raw.orders) { if (o && o.order_id) state.orders.set(o.order_id, o); } } if (Array.isArray(raw.creditedOrders)) { for (const id of raw.creditedOrders) state.creditedOrders.add(id); } if (Array.isArray(raw.withdrawals)) { for (const w of raw.withdrawals) { if (w && w.withdrawal_id) state.withdrawals.set(w.withdrawal_id, w); } } if (Array.isArray(raw.webhookLogs)) { state.webhookLogs = raw.webhookLogs.slice(-200); } } } catch (err) { console.error("Failed to load webhook store:", err.message); if (state.merchants.size === 0) { state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant }); } } }  function saveStore() { try { const payload = { usdtRate: state.usdtRate, paymentSlots: state.paymentSlots, merchants: Array.from(state.merchants.values()), orders: Array.from(state.orders.values()), creditedOrders: Array.from(state.creditedOrders), withdrawals: Array.from(state.withdrawals.values()), webhookLogs: state.webhookLogs.slice(-200) }; fs.writeFileSync(STORE_FILE, JSON.stringify(payload, null, 2)); } catch (err) { console.error("Failed to save webhook store:", err.message); } }  loadStore();  function pickPaymentOptionForMerchant(merchantId, requestedSlotId = "") { const activeSlots = state.paymentSlots.filter((s) => s.active && (s.upi_id \vert{}\vert{} s.qr_url)); const merchant = state.merchants.get(merchantId);  const preferredSlot = String( requestedSlotId \vert{}\vert{} (merchant && merchant.payment_mode !== "ROTATE_ALL" ? merchant.payment_mode : "") \vert{}\vert{} "" ).trim();  if (preferredSlot) { const explicit = activeSlots.find((s) => s.slot_id === preferredSlot); if (explicit) { return { ...explicit, upi_id: explicit.upi_id \vert{}\vert{} DEFAULT_UPI_ID }; } }  if (activeSlots.length > 0) { const chosen = activeSlots[state.slotCursor \% activeSlots.length]; state.slotCursor = (state.slotCursor + 1) \% activeSlots.length; return { ...chosen, upi_id: chosen.upi_id \vert{}\vert{} DEFAULT_UPI_ID }; }  return { slot_id: "DEFAULT", label: "Default UPI", type: "DYNAMIC_QR", upi_id: DEFAULT_UPI_ID, qr_url: "", active: true }; }  function buildBaseString(payload) { const keys = Object.keys(payload) .filter((key) => key !== "sign" && payload[key] !== undefined && payload[key] !== null) .sort(); return keys .map((key) => { const val = payload[key]; return `${key}=${typeof val === "object" ? JSON.stringify(val) : val}`; }) .join("&"); }  function signPayload(payload, secret) { if (!secret) return ""; return crypto.createHmac("sha256", secret).update(buildBaseString(payload)).digest("hex"); }  function verifySignatureWithSecret(payload, secret) { if (!payload \vert{}\vert{} typeof payload.sign !== "string" \vert{}\vert{} !payload.sign.trim() \vert{}\vert{} !secret) { return { valid: false, reason: "missing_sign_or_secret" }; } const expectedHex = crypto .createHmac("sha256", secret) .update(buildBaseString(payload)) .digest("hex"); const actualBuf = Buffer.from(payload.sign.trim(), "utf8"); const expectedBuf = Buffer.from(expectedHex, "utf8"); if (actualBuf.length !== expectedBuf.length) { return { valid: false, reason: "length_mismatch", expectedHex }; } const valid = crypto.timingSafeEqual(actualBuf, expectedBuf); return { valid, reason: valid ? "ok" : "hash_mismatch", expectedHex }; }  function findMatchingMerchant(payload, req) { const apiKeyHeader = String(req.headers["x-api-key"] \vert{}\vert{} "").trim(); const explicitMerchantId = String(payload?.merchant_id \vert{}\vert{} req.query?.merchant_id \vert{}\vert{} "").trim();  if (apiKeyHeader) { for (const m of state.merchants.values()) { if (m.api_key === apiKeyHeader) return m; } }  if (explicitMerchantId && state.merchants.has(explicitMerchantId)) { const targetMerchant = state.merchants.get(explicitMerchantId); const secretToCheck = targetMerchant.webhook_secret \vert{}\vert{} GLOBAL_WEBHOOK_SECRET; if (!secretToCheck) return targetMerchant; const check = verifySignatureWithSecret(payload, secretToCheck); if (check.valid) return targetMerchant; return null; }  const candidateSecrets = []; if (GLOBAL_WEBHOOK_SECRET) candidateSecrets.push(GLOBAL_WEBHOOK_SECRET); for (const m of state.merchants.values()) { if (m.webhook_secret && !candidateSecrets.includes(m.webhook_secret)) { candidateSecrets.push(m.webhook_secret); } }  for (const secret of candidateSecrets) { const check = verifySignatureWithSecret(payload, secret); if (check.valid) { for (const m of state.merchants.values()) { if (m.webhook_secret === secret) return m; } return state.merchants.get(defaultMerchant.merchant_id); } } return null; }  function recordWebhookLog(entry) { state.webhookLogs.push({ id: `LOG_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`, timestamp: new Date().toISOString(), ...entry }); if (state.webhookLogs.length > 200) { state.webhookLogs = state.webhookLogs.slice(-200); } saveStore(); }  function requireAdmin(req, res, next) { if (!ADMIN_PASSKEY) return next(); const provided = String(req.headers["x-admin-key"] \vert{}\vert{} req.query.key \vert{}\vert{} "").trim(); if (provided === ADMIN_PASSKEY) return next(); return res.status(401).json({ ok: false, error: "Admin passkey required" }); }  function requireMerchant(req, res, next) { const token = String(req.headers["x-merchant-token"] \vert{}\vert{} "").trim(); const merchantId = verifyMerchantToken(token); if (!merchantId) { return res.status(401).json({ ok: false, error: "Merchant session expired or invalid" }); } const merchant = state.merchants.get(merchantId); if (!merchant \vert{}\vert{} merchant.active === false) { return res.status(403).json({ ok: false, error: "Merchant account inactive" }); } req.merchant = merchant; return next(); }  function creditOrderIfPaid(orderRecord, merchant) { const numericAmount = Number(orderRecord.amount \vert{}\vert{} 0); if (orderRecord.status === "PAID" && !state.creditedOrders.has(orderRecord.order_id)) { state.creditedOrders.add(orderRecord.order_id); const feePct = Number(merchant?.fee_percent \vert{}\vert{} 0); const feeAmount = Number(((numericAmount * feePct) / 100).toFixed(2)); const netCredit = Number(Math.max(0, numericAmount - feeAmount).toFixed(2));  orderRecord.credited = true; orderRecord.fee_amount = feeAmount; orderRecord.net_credited = netCredit; orderRecord.credited_at = new Date().toISOString();  if (merchant) { merchant.balance = Number((Number(merchant.balance \vert{}\vert{} 0) + netCredit).toFixed(2)); } return { newlyCredited: true, amount: numericAmount, netCredit, feeAmount }; } orderRecord.credited = state.creditedOrders.has(orderRecord.order_id); return { newlyCredited: false, amount: numericAmount, netCredit: Number(orderRecord.net_credited \vert{}\vert{} 0) }; }  async function forwardMerchantCallback(merchant, orderRecord) { if (!merchant \vert{}\vert{} !merchant.callback_url) { return { forwarded: false, reason: "no_callback_url" }; } const outboundBody = { order_id: orderRecord.order_id, merchant_order_id: orderRecord.merchant_order_id, merchant_id: merchant.merchant_id, amount: Number(orderRecord.amount \vert{}\vert{} 0).toFixed(2), status: orderRecord.status, utr: orderRecord.utr \vert{}\vert{} "" }; outboundBody.sign = signPayload(outboundBody, merchant.webhook_secret \vert{}\vert{} GLOBAL_WEBHOOK_SECRET);  try { const resp = await fetch(merchant.callback_url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(outboundBody) }); const text = await resp.text(); return { forwarded: true, status: resp.status, body: text.slice(0, 300) }; } catch (err) { return { forwarded: false, error: err.message }; } }  app.get("/health", (_req, res) => { res.json({ ok: true, service: "novapay-webhook", merchantsCount: state.merchants.size, ordersCount: state.orders.size, usdtRate: state.usdtRate }); });  app.get("/api/payment-options", (req, res) => { const merchantId = String(req.query.merchant_id \vert{}\vert{} "MERCH_DEFAULT").trim(); const slotId = String(req.query.slot_id \vert{}\vert{} "").trim(); const option = pickPaymentOptionForMerchant(merchantId, slotId); const activeOptions = state.paymentSlots.filter((s) => s.active && (s.upi_id \vert{}\vert{} s.qr_url)); saveStore(); return res.json({ ok: true, merchant_id: merchantId, selected: option, options: activeOptions }); });  app.post("/webhooks/novapay", async (req, res) => { const matchedMerchant = findMatchingMerchant(req.body, req); const hasAnySecretConfigured = Boolean(GLOBAL_WEBHOOK_SECRET) \vert{}\vert{} Array.from(state.merchants.values()).some((m) => Boolean(m.webhook_secret));  if (hasAnySecretConfigured && !matchedMerchant) { recordWebhookLog({ type: "inbound_webhook", status: 401, ok: false, order_id: req.body?.order_id \vert{}\vert{} null, error: "Invalid webhook signature", payload: req.body }); return res.status(401).json({ ok: false, error: "Invalid webhook signature" }); }  const merchant = matchedMerchant \vert{}\vert{} state.merchants.get(defaultMerchant.merchant_id) \vert{}\vert{} defaultMerchant; const { order_id, merchant_order_id, status, amount, utr } = req.body \vert{}\vert{} {};  if (!order_id) { return res.status(400).json({ ok: false, error: "Missing order_id" }); }  const numericAmount = Number(amount \vert{}\vert{} 0); const existing = state.orders.get(order_id);  const record = { order_id, merchant_id: merchant.merchant_id, merchant_name: merchant.name, merchant_order_id: merchant_order_id \vert{}\vert{} existing?.merchant_order_id \vert{}\vert{} null, status: status \vert{}\vert{} existing?.status \vert{}\vert{} "PENDING", amount: Number.isFinite(numericAmount) ? numericAmount : Number(existing?.amount \vert{}\vert{} 0), utr: utr \vert{}\vert{} existing?.utr \vert{}\vert{} "", submitted_utr: existing?.submitted_utr \vert{}\vert{} "", credited: state.creditedOrders.has(order_id), created_at: existing?.created_at \vert{}\vert{} new Date().toISOString(), updated_at: new Date().toISOString(), credited_at: existing?.credited_at \vert{}\vert{} null };  const creditResult = creditOrderIfPaid(record, merchant); state.orders.set(order_id, record); saveStore();  const forwardResult = await forwardMerchantCallback(merchant, record);  recordWebhookLog({ type: "inbound_webhook", status: 200, ok: true, order_id, merchant_id: merchant.merchant_id, newly_credited: creditResult.newlyCredited, forward: forwardResult, payload: req.body });  return res.status(200).json({ ok: true, order: record, merchant_balance: merchant.balance, forward: forwardResult }); });  app.post("/api/orders/:orderId/utr", (req, res) => { const orderId = String(req.params.orderId \vert{}\vert{} "").trim(); const utr = String(req.body?.utr \vert{}\vert{} "").trim(); if (!orderId) { return res.status(400).json({ ok: false, error: "Order ID required" }); } if (!utr) { return res.json({ ok: true, skipped: true, message: "UTR is optional" }); }  const order = state.orders.get(orderId); if (order) { order.submitted_utr = utr; if (!order.utr) order.utr = utr; order.updated_at = new Date().toISOString(); state.orders.set(orderId, order); saveStore(); }  return res.json({ ok: true, order_id: orderId, utr }); });  app.post("/api/admin/reconcile-statement", requireAdmin, async (req, res) => { const entries = Array.isArray(req.body?.entries) ? req.body.entries : []; const matched = []; const unmatchedEntries = [];  for (const rawEntry of entries) { const entryAmt = Number(rawEntry?.amount); const entryUtr = String(rawEntry?.utr \vert{}\vert{} "").trim(); if (!Number.isFinite(entryAmt) \vert{}\vert{} entryAmt <= 0) continue;  const candidate = Array.from(state.orders.values()).find((o) => { if (String(o.status \vert{}\vert{} "").toUpperCase() === "PAID") return false; const sameAmt = Math.abs(Number(o.amount \vert{}\vert{} 0) - entryAmt) < 0.01; if (!sameAmt) return false; const orderUtr = String(o.utr \vert{}\vert{} o.submitted_utr \vert{}\vert{} "").trim(); if (entryUtr && orderUtr) return entryUtr === orderUtr; return true; });  if (!candidate) { unmatchedEntries.push({ amount: entryAmt, utr: entryUtr }); continue; }  candidate.status = "PAID"; if (entryUtr) candidate.utr = entryUtr; candidate.updated_at = new Date().toISOString();  const merchant = state.merchants.get(candidate.merchant_id) \vert{}\vert{} state.merchants.get(defaultMerchant.merchant_id) \vert{}\vert{} defaultMerchant;  creditOrderIfPaid(candidate, merchant); state.orders.set(candidate.order_id, candidate); const forwardResult = await forwardMerchantCallback(merchant, candidate); matched.push({ order_id: candidate.order_id, amount: entryAmt, utr: entryUtr, forward: forwardResult }); }  saveStore(); return res.json({ ok: true, matched_count: matched.length, matched, unmatched_entries: unmatchedEntries }); });  app.post("/api/merchant/login", (req, res) => { const loginId = String(req.body?.login_id \vert{}\vert{} "").trim().toLowerCase(); const password = String(req.body?.password \vert{}\vert{} ""); if (!loginId \vert{}\vert{} !password) { return res.status(400).json({ ok: false, error: "Login ID and password required" }); }  const passHash = hashPassword(password); const merchant = Array.from(state.merchants.values()).find( (m) => String(m.login_id \vert{}\vert{} "").toLowerCase() === loginId && m.password_hash === passHash );  if (!merchant) { return res.status(401).json({ ok: false, error: "Invalid merchant credentials" }); } if (merchant.active === false) { return res.status(403).json({ ok: false, error: "Merchant account disabled" }); }  return res.json({ ok: true, token: createMerchantToken(merchant.merchant_id), merchant: sanitizeMerchantForSelf(merchant), usdt_rate: state.usdtRate }); });  app.get("/api/merchant/dashboard", requireMerchant, (req, res) => { const m = req.merchant; const merchantOrders = Array.from(state.orders.values()) .filter((o) => o.merchant_id === m.merchant_id) .sort((a, b) => new Date(b.updated_at \vert{}\vert{} b.created_at) - new Date(a.updated_at \vert{}\vert{} a.created_at));  const merchantWithdrawals = Array.from(state.withdrawals.values()) .filter((w) => w.merchant_id === m.merchant_id) .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));  return res.json({ ok: true, merchant: sanitizeMerchantForSelf(m), usdt_rate: state.usdtRate, orders: merchantOrders, withdrawals: merchantWithdrawals }); });  app.post("/api/merchant/withdrawals", requireMerchant, (req, res) => { const m = req.merchant; const amountInr = Number(req.body?.amount_inr); const network = String(req.body?.network \vert{}\vert{} "TRC20").trim().toUpperCase(); const usdtAddress = String(req.body?.usdt_address \vert{}\vert{} "").trim();  if (!Number.isFinite(amountInr) \vert{}\vert{} amountInr <= 0) { return res.status(400).json({ ok: false, error: "Enter a valid INR withdrawal amount" }); } if (!["TRC20", "BEP20", "ERC20", "POLYGON"].includes(network)) { return res.status(400).json({ ok: false, error: "Select a supported network (TRC20, BEP20, ERC20, POLYGON)" }); } if (!usdtAddress \vert{}\vert{} usdtAddress.length < 15) { return res.status(400).json({ ok: false, error: "Enter a valid USDT wallet address" }); } if (Number(m.balance \vert{}\vert{} 0) < amountInr) { return res.status(400).json({ ok: false, error: "Insufficient merchant balance" }); }  const rate = Number(state.usdtRate \vert{}\vert{} 94); const amountUsdt = Number((amountInr / rate).toFixed(4)); m.balance = Number((Number(m.balance) - amountInr).toFixed(2));  const withdrawalId = `WD_USDT_${Date.now()}_${crypto.randomBytes(2).toString("hex").toUpperCase()}`; const record = { withdrawal_id: withdrawalId, merchant_id: m.merchant_id, merchant_name: m.name, amount_inr: Number(amountInr.toFixed(2)), usdt_rate: rate, amount_usdt: amountUsdt, network, usdt_address: usdtAddress, status: "PENDING", tx_hash: "", created_at: new Date().toISOString(), updated_at: new Date().toISOString() };  state.withdrawals.set(withdrawalId, record); saveStore();  return res.json({ ok: true, withdrawal: record, balance: m.balance }); });  app.get("/api/admin/overview", requireAdmin, (_req, res) => { const merchantsList = Array.from(state.merchants.values()).map(sanitizeMerchantForAdmin); const ordersList = Array.from(state.orders.values()).sort( (a, b) => new Date(b.updated_at \vert{}\vert{} b.created_at) - new Date(a.updated_at \vert{}\vert{} a.created_at) ); const withdrawalsList = Array.from(state.withdrawals.values()).sort( (a, b) => new Date(b.created_at) - new Date(a.created_at) );  const totalBalance = Number( merchantsList.reduce((sum, m) => sum + Number(m.balance \vert{}\vert{} 0), 0).toFixed(2) ); const paidVolume = Number( ordersList .filter((o) => o.status === "PAID") .reduce((sum, o) => sum + Number(o.amount \vert{}\vert{} 0), 0) .toFixed(2) ); const pendingUsdt = Number( withdrawalsList .filter((w) => w.status === "PENDING") .reduce((sum, w) => sum + Number(w.amount_usdt \vert{}\vert{} 0), 0) .toFixed(4) );  res.json({ ok: true, usdt_rate: state.usdtRate, payment_slots: state.paymentSlots, stats: { merchantCount: merchantsList.length, orderCount: ordersList.length, creditedCount: state.creditedOrders.size, totalMerchantBalance: totalBalance, paidOrderVolume: paidVolume, pendingUsdtPayouts: pendingUsdt }, merchants: merchantsList, orders: ordersList, withdrawals: withdrawalsList, logs: state.webhookLogs.slice(-50).reverse() }); });  app.post("/api/admin/payment-slots", requireAdmin, (req, res) => { const incoming = Array.isArray(req.body?.slots) ? req.body.slots : []; state.paymentSlots = normalizeSlots(incoming); saveStore(); return res.json({ ok: true, payment_slots: state.paymentSlots }); });  app.post("/api/admin/settings/usdt-rate", requireAdmin, (req, res) => { const rate = Number(req.body?.usdt_rate); if (!Number.isFinite(rate) \vert{}\vert{} rate <= 0) { return res.status(400).json({ ok: false, error: "Valid INR per USDT rate required" }); } state.usdtRate = Number(rate.toFixed(2)); saveStore(); return res.json({ ok: true, usdt_rate: state.usdtRate }); });  app.post("/api/admin/merchants", requireAdmin, (req, res) => { try { const name = String(req.body?.name \vert{}\vert{} "").trim(); const loginId = String(req.body?.login_id \vert{}\vert{} "").trim().toLowerCase(); const password = String(req.body?.password \vert{}\vert{} "").trim() \vert{}\vert{} crypto.randomBytes(6).toString("hex"); const paymentMode = String(req.body?.payment_mode \vert{}\vert{} "ROTATE_ALL").trim(); const feePercent = Number(req.body?.fee_percent \vert{}\vert{} 0); const webhookSecret = String(req.body?.webhook_secret \vert{}\vert{} "").trim() \vert{}\vert{} GLOBAL_WEBHOOK_SECRET \vert{}\vert{} crypto.randomBytes(16).toString("hex"); const callbackUrl = String(req.body?.callback_url \vert{}\vert{} "").trim(); const rawBalance = req.body?.balance; const parsedBalance = rawBalance === "" \vert{}\vert{} rawBalance === undefined \vert{}\vert{} rawBalance === null ? 0 : Number(rawBalance);  if (!name) { return res.status(400).json({ ok: false, error: "Merchant name is required" }); } if (!Number.isFinite(parsedBalance)) { return res.status(400).json({ ok: false, error: "Initial balance must be a valid number" }); } if (!Number.isFinite(feePercent) \vert{}\vert{} feePercent < 0 \vert{}\vert{} feePercent >= 100) { return res.status(400).json({ ok: false, error: "Fee percent must be between 0 and 99" }); }  const merchantId = `MERCH_${Date.now().toString(36).toUpperCase()}`;
-    const finalLoginId = loginId || `user_${merchantId.toLowerCase()}`;  const duplicateLogin = Array.from(state.merchants.values()).some( (m) => String(m.login_id \vert{}\vert{} "").toLowerCase() === finalLoginId ); if (duplicateLogin) { return res.status(400).json({ ok: false, error: "Login ID already exists" }); }  const merchant = { merchant_id: merchantId, name, login_id: finalLoginId, password_hash: hashPassword(password), api_key: `np_live_${crypto.randomBytes(12).toString("hex")}`,
+  return `${payload}.${sig}`;
+}
+
+function verifyMerchantToken(token) {
+  if (!token || !token.includes(".")) return null;
+  const [payload, sig] = token.split(".");
+  const expected = crypto
+    .createHmac("sha256", MERCHANT_AUTH_SECRET)
+    .update(payload)
+    .digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!parsed.mid || Date.now() > Number(parsed.exp || 0)) return null;
+    return parsed.mid;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeMerchantForAdmin(m) {
+  const { password_hash, ...safe } = m;
+  return safe;
+}
+
+function sanitizeMerchantForSelf(m) {
+  const { password_hash, webhook_secret, ...safe } = m;
+  return safe;
+}
+
+function normalizeSlots(rawSlots) {
+  const base = createDefaultSlots();
+  if (!Array.isArray(rawSlots)) return base;
+  return base.map((def, idx) => {
+    const found = rawSlots.find((s) => s && s.slot_id === def.slot_id) || rawSlots[idx];
+    if (!found) return def;
+    const upi = String(found.upi_id || "").trim();
+    const qrUrl = String(found.qr_url || "").trim();
+    const type = ["DYNAMIC_QR", "INTENT_QR", "STATIC_QR"].includes(
+      String(found.type || "").toUpperCase()
+    )
+      ? String(found.type).toUpperCase()
+      : def.type;
+    return {
+      slot_id: def.slot_id,
+      label: String(found.label || def.label).trim() || def.label,
+      type,
+      upi_id: upi,
+      qr_url: qrUrl,
+      active: Boolean(found.active) && Boolean(upi || qrUrl)
+    };
+  });
+}
+
+function loadStore() {
+  try {
+    if (!fs.existsSync(STORE_FILE)) {
+      state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant });
+      saveStore();
+      return;
+    }
+    const raw = JSON.parse(fs.readFileSync(STORE_FILE, "utf8"));
+    if (raw && typeof raw === "object") {
+      if (Number(raw.usdtRate) > 0) state.usdtRate = Number(raw.usdtRate);
+      state.paymentSlots = normalizeSlots(raw.paymentSlots);
+
+      if (Array.isArray(raw.merchants) && raw.merchants.length > 0) {
+        for (const m of raw.merchants) {
+          if (m && m.merchant_id) {
+            state.merchants.set(m.merchant_id, {
+              ...m,
+              login_id: m.login_id || m.merchant_id.toLowerCase(),
+              password_hash: m.password_hash || hashPassword("merchant123"),
+              payment_mode: m.payment_mode || "ROTATE_ALL",
+              fee_percent: Number(m.fee_percent || 0),
+              balance: Number(m.balance || 0)
+            });
+          }
+        }
+      } else {
+        state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant });
+      }
+
+      if (Array.isArray(raw.orders)) {
+        for (const o of raw.orders) {
+          if (o && o.order_id) state.orders.set(o.order_id, o);
+        }
+      }
+      if (Array.isArray(raw.creditedOrders)) {
+        for (const id of raw.creditedOrders) state.creditedOrders.add(id);
+      }
+      if (Array.isArray(raw.withdrawals)) {
+        for (const w of raw.withdrawals) {
+          if (w && w.withdrawal_id) state.withdrawals.set(w.withdrawal_id, w);
+        }
+      }
+      if (Array.isArray(raw.webhookLogs)) {
+        state.webhookLogs = raw.webhookLogs.slice(-200);
+      }
+    }
+  } catch (err) {
+    console.error("Failed to load webhook store:", err.message);
+    if (state.merchants.size === 0) {
+      state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant });
+    }
+  }
+}
+
+function saveStore() {
+  try {
+    const payload = {
+      usdtRate: state.usdtRate,
+      paymentSlots: state.paymentSlots,
+      merchants: Array.from(state.merchants.values()),
+      orders: Array.from(state.orders.values()),
+      creditedOrders: Array.from(state.creditedOrders),
+      withdrawals: Array.from(state.withdrawals.values()),
+      webhookLogs: state.webhookLogs.slice(-200)
+    };
+    fs.writeFileSync(STORE_FILE, JSON.stringify(payload, null, 2));
+  } catch (err) {
+    console.error("Failed to save webhook store:", err.message);
+  }
+}
+
+loadStore();
+
+function pickPaymentOptionForMerchant(merchantId, requestedSlotId = "") {
+  const activeSlots = state.paymentSlots.filter((s) => s.active && (s.upi_id || s.qr_url));
+  const merchant = state.merchants.get(merchantId);
+
+  const preferredSlot = String(
+    requestedSlotId ||
+      (merchant && merchant.payment_mode !== "ROTATE_ALL" ? merchant.payment_mode : "") ||
+      ""
+  ).trim();
+
+  if (preferredSlot) {
+    const explicit = activeSlots.find((s) => s.slot_id === preferredSlot);
+    if (explicit) {
+      return { ...explicit, upi_id: explicit.upi_id || DEFAULT_UPI_ID };
+    }
+  }
+
+  if (activeSlots.length > 0) {
+    const chosen = activeSlots[state.slotCursor % activeSlots.length];
+    state.slotCursor = (state.slotCursor + 1) % activeSlots.length;
+    return { ...chosen, upi_id: chosen.upi_id || DEFAULT_UPI_ID };
+  }
+
+  return {
+    slot_id: "DEFAULT",
+    label: "Default UPI",
+    type: "DYNAMIC_QR",
+    upi_id: DEFAULT_UPI_ID,
+    qr_url: "",
+    active: true
+  };
+}
+
+function buildBaseString(payload) {
+  const keys = Object.keys(payload)
+    .filter((key) => key !== "sign" && payload[key] !== undefined && payload[key] !== null)
+    .sort();
+  return keys
+    .map((key) => {
+      const val = payload[key];
+      return `${key}=${typeof val === "object" ? JSON.stringify(val) : val}`;
+    })
+    .join("&");
+}
+
+function signPayload(payload, secret) {
+  if (!secret) return "";
+  return crypto.createHmac("sha256", secret).update(buildBaseString(payload)).digest("hex");
+}
+
+function verifySignatureWithSecret(payload, secret) {
+  if (!payload || typeof payload.sign !== "string" || !payload.sign.trim() || !secret) {
+    return { valid: false, reason: "missing_sign_or_secret" };
+  }
+  const expectedHex = crypto
+    .createHmac("sha256", secret)
+    .update(buildBaseString(payload))
+    .digest("hex");
+  const actualBuf = Buffer.from(payload.sign.trim(), "utf8");
+  const expectedBuf = Buffer.from(expectedHex, "utf8");
+  if (actualBuf.length !== expectedBuf.length) {
+    return { valid: false, reason: "length_mismatch", expectedHex };
+  }
+  const valid = crypto.timingSafeEqual(actualBuf, expectedBuf);
+  return { valid, reason: valid ? "ok" : "hash_mismatch", expectedHex };
+}
+
+function findMatchingMerchant(payload, req) {
+  const apiKeyHeader = String(req.headers["x-api-key"] || "").trim();
+  const explicitMerchantId = String(payload?.merchant_id || req.query?.merchant_id || "").trim();
+
+  if (apiKeyHeader) {
+    for (const m of state.merchants.values()) {
+      if (m.api_key === apiKeyHeader) return m;
+    }
+  }
+
+  if (explicitMerchantId && state.merchants.has(explicitMerchantId)) {
+    const targetMerchant = state.merchants.get(explicitMerchantId);
+    const secretToCheck = targetMerchant.webhook_secret || GLOBAL_WEBHOOK_SECRET;
+    if (!secretToCheck) return targetMerchant;
+    const check = verifySignatureWithSecret(payload, secretToCheck);
+    if (check.valid) return targetMerchant;
+    return null;
+  }
+
+  const candidateSecrets = [];
+  if (GLOBAL_WEBHOOK_SECRET) candidateSecrets.push(GLOBAL_WEBHOOK_SECRET);
+  for (const m of state.merchants.values()) {
+    if (m.webhook_secret && !candidateSecrets.includes(m.webhook_secret)) {
+      candidateSecrets.push(m.webhook_secret);
+    }
+  }
+
+  for (const secret of candidateSecrets) {
+    const check = verifySignatureWithSecret(payload, secret);
+    if (check.valid) {
+      for (const m of state.merchants.values()) {
+        if (m.webhook_secret === secret) return m;
+      }
+      return state.merchants.get(defaultMerchant.merchant_id);
+    }
+  }
+  return null;
+}
+
+function recordWebhookLog(entry) {
+  state.webhookLogs.push({
+    id: `LOG_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`,
+    timestamp: new Date().toISOString(),
+    ...entry
+  });
+  if (state.webhookLogs.length > 200) {
+    state.webhookLogs = state.webhookLogs.slice(-200);
+  }
+  saveStore();
+}
+
+function requireAdmin(req, res, next) {
+  if (!ADMIN_PASSKEY) return next();
+  const provided = String(req.headers["x-admin-key"] || req.query.key || "").trim();
+  if (provided === ADMIN_PASSKEY) return next();
+  return res.status(401).json({ ok: false, error: "Admin passkey required" });
+}
+
+function requireMerchant(req, res, next) {
+  const token = String(req.headers["x-merchant-token"] || "").trim();
+  const merchantId = verifyMerchantToken(token);
+  if (!merchantId) {
+    return res.status(401).json({ ok: false, error: "Merchant session expired or invalid" });
+  }
+  const merchant = state.merchants.get(merchantId);
+  if (!merchant || merchant.active === false) {
+    return res.status(403).json({ ok: false, error: "Merchant account inactive" });
+  }
+  req.merchant = merchant;
+  return next();
+}
+
+function creditOrderIfPaid(orderRecord, merchant) {
+  const numericAmount = Number(orderRecord.amount || 0);
+  if (orderRecord.status === "PAID" && !state.creditedOrders.has(orderRecord.order_id)) {
+    state.creditedOrders.add(orderRecord.order_id);
+    const feePct = Number(merchant?.fee_percent || 0);
+    const feeAmount = Number(((numericAmount * feePct) / 100).toFixed(2));
+    const netCredit = Number(Math.max(0, numericAmount - feeAmount).toFixed(2));
+
+    orderRecord.credited = true;
+    orderRecord.fee_amount = feeAmount;
+    orderRecord.net_credited = netCredit;
+    orderRecord.credited_at = new Date().toISOString();
+
+    if (merchant) {
+      merchant.balance = Number((Number(merchant.balance || 0) + netCredit).toFixed(2));
+    }
+    return { newlyCredited: true, amount: numericAmount, netCredit, feeAmount };
+  }
+  orderRecord.credited = state.creditedOrders.has(orderRecord.order_id);
+  return {
+    newlyCredited: false,
+    amount: numericAmount,
+    netCredit: Number(orderRecord.net_credited || 0)
+  };
+}
+
+async function forwardMerchantCallback(merchant, orderRecord) {
+  if (!merchant || !merchant.callback_url) {
+    return { forwarded: false, reason: "no_callback_url" };
+  }
+  const outboundBody = {
+    order_id: orderRecord.order_id,
+    merchant_order_id: orderRecord.merchant_order_id,
+    merchant_id: merchant.merchant_id,
+    amount: Number(orderRecord.amount || 0).toFixed(2),
+    status: orderRecord.status,
+    utr: orderRecord.utr || ""
+  };
+  outboundBody.sign = signPayload(outboundBody, merchant.webhook_secret || GLOBAL_WEBHOOK_SECRET);
+
+  try {
+    const resp = await fetch(merchant.callback_url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(outboundBody)
+    });
+    const text = await resp.text();
+    return { forwarded: true, status: resp.status, body: text.slice(0, 300) };
+  } catch (err) {
+    return { forwarded: false, error: err.message };
+  }
+}
+
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "novapay-webhook",
+    merchantsCount: state.merchants.size,
+    ordersCount: state.orders.size,
+    usdtRate: state.usdtRate
+  });
+});
+
+app.get("/api/payment-options", (req, res) => {
+  const merchantId = String(req.query.merchant_id || "MERCH_DEFAULT").trim();
+  const slotId = String(req.query.slot_id || "").trim();
+  const option = pickPaymentOptionForMerchant(merchantId, slotId);
+  const activeOptions = state.paymentSlots.filter((s) => s.active && (s.upi_id || s.qr_url));
+  saveStore();
+  return res.json({
+    ok: true,
+    merchant_id: merchantId,
+    selected: option,
+    options: activeOptions
+  });
+});
+
+app.post("/webhooks/novapay", async (req, res) => {
+  const matchedMerchant = findMatchingMerchant(req.body, req);
+  const hasAnySecretConfigured =
+    Boolean(GLOBAL_WEBHOOK_SECRET) ||
+    Array.from(state.merchants.values()).some((m) => Boolean(m.webhook_secret));
+
+  if (hasAnySecretConfigured && !matchedMerchant) {
+    recordWebhookLog({
+      type: "inbound_webhook",
+      status: 401,
+      ok: false,
+      order_id: req.body?.order_id || null,
+      error: "Invalid webhook signature",
+      payload: req.body
+    });
+    return res.status(401).json({ ok: false, error: "Invalid webhook signature" });
+  }
+
+  const merchant =
+    matchedMerchant || state.merchants.get(defaultMerchant.merchant_id) || defaultMerchant;
+  const { order_id, merchant_order_id, status, amount, utr } = req.body || {};
+
+  if (!order_id) {
+    return res.status(400).json({ ok: false, error: "Missing order_id" });
+  }
+
+  const numericAmount = Number(amount || 0);
+  const existing = state.orders.get(order_id);
+
+  const record = {
+    order_id,
+    merchant_id: merchant.merchant_id,
+    merchant_name: merchant.name,
+    merchant_order_id: merchant_order_id || existing?.merchant_order_id || null,
+    status: status || existing?.status || "PENDING",
+    amount: Number.isFinite(numericAmount) ? numericAmount : Number(existing?.amount || 0),
+    utr: utr || existing?.utr || "",
+    submitted_utr: existing?.submitted_utr || "",
+    credited: state.creditedOrders.has(order_id),
+    created_at: existing?.created_at || new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    credited_at: existing?.credited_at || null
+  };
+
+  const creditResult = creditOrderIfPaid(record, merchant);
+  state.orders.set(order_id, record);
+  saveStore();
+
+  const forwardResult = await forwardMerchantCallback(merchant, record);
+
+  recordWebhookLog({
+    type: "inbound_webhook",
+    status: 200,
+    ok: true,
+    order_id,
+    merchant_id: merchant.merchant_id,
+    newly_credited: creditResult.newlyCredited,
+    forward: forwardResult,
+    payload: req.body
+  });
+
+  return res.status(200).json({
+    ok: true,
+    order: record,
+    merchant_balance: merchant.balance,
+    forward: forwardResult
+  });
+});
+
+app.post("/api/orders/:orderId/utr", (req, res) => {
+  const orderId = String(req.params.orderId || "").trim();
+  const utr = String(req.body?.utr || "").trim();
+  if (!orderId) {
+    return res.status(400).json({ ok: false, error: "Order ID required" });
+  }
+  if (!utr) {
+    return res.json({ ok: true, skipped: true, message: "UTR is optional" });
+  }
+
+  const order = state.orders.get(orderId);
+  if (order) {
+    order.submitted_utr = utr;
+    if (!order.utr) order.utr = utr;
+    order.updated_at = new Date().toISOString();
+    state.orders.set(orderId, order);
+    saveStore();
+  }
+
+  return res.json({ ok: true, order_id: orderId, utr });
+});
+
+app.post("/api/admin/reconcile-statement", requireAdmin, async (req, res) => {
+  const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+  const matched = [];
+  const unmatchedEntries = [];
+
+  for (const rawEntry of entries) {
+    const entryAmt = Number(rawEntry?.amount);
+    const entryUtr = String(rawEntry?.utr || "").trim();
+    if (!Number.isFinite(entryAmt) || entryAmt <= 0) continue;
+
+    const candidate = Array.from(state.orders.values()).find((o) => {
+      if (String(o.status || "").toUpperCase() === "PAID") return false;
+      const sameAmt = Math.abs(Number(o.amount || 0) - entryAmt) < 0.01;
+      if (!sameAmt) return false;
+      const orderUtr = String(o.utr || o.submitted_utr || "").trim();
+      if (entryUtr && orderUtr) return entryUtr === orderUtr;
+      return true;
+    });
+
+    if (!candidate) {
+      unmatchedEntries.push({ amount: entryAmt, utr: entryUtr });
+      continue;
+    }
+
+    candidate.status = "PAID";
+    if (entryUtr) candidate.utr = entryUtr;
+    candidate.updated_at = new Date().toISOString();
+
+    const merchant =
+      state.merchants.get(candidate.merchant_id) ||
+      state.merchants.get(defaultMerchant.merchant_id) ||
+      defaultMerchant;
+
+    creditOrderIfPaid(candidate, merchant);
+    state.orders.set(candidate.order_id, candidate);
+    const forwardResult = await forwardMerchantCallback(merchant, candidate);
+    matched.push({
+      order_id: candidate.order_id,
+      amount: entryAmt,
+      utr: entryUtr,
+      forward: forwardResult
+    });
+  }
+
+  saveStore();
+  return res.json({
+    ok: true,
+    matched_count: matched.length,
+    matched,
+    unmatched_entries: unmatchedEntries
+  });
+});
+
+app.post("/api/merchant/login", (req, res) => {
+  const loginId = String(req.body?.login_id || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+  if (!loginId || !password) {
+    return res.status(400).json({ ok: false, error: "Login ID and password required" });
+  }
+
+  const passHash = hashPassword(password);
+  const merchant = Array.from(state.merchants.values()).find(
+    (m) => String(m.login_id || "").toLowerCase() === loginId && m.password_hash === passHash
+  );
+
+  if (!merchant) {
+    return res.status(401).json({ ok: false, error: "Invalid merchant credentials" });
+  }
+  if (merchant.active === false) {
+    return res.status(403).json({ ok: false, error: "Merchant account disabled" });
+  }
+
+  return res.json({
+    ok: true,
+    token: createMerchantToken(merchant.merchant_id),
+    merchant: sanitizeMerchantForSelf(merchant),
+    usdt_rate: state.usdtRate
+  });
+});
+
+app.get("/api/merchant/dashboard", requireMerchant, (req, res) => {
+  const m = req.merchant;
+  const merchantOrders = Array.from(state.orders.values())
+    .filter((o) => o.merchant_id === m.merchant_id)
+    .sort((a, b) => new Date(b.updated_at || b.created_at) - new Date(a.updated_at || a.created_at));
+
+  const merchantWithdrawals = Array.from(state.withdrawals.values())
+    .filter((w) => w.merchant_id === m.merchant_id)
+    .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+
+  return res.json({
+    ok: true,
+    merchant: sanitizeMerchantForSelf(m),
+    usdt_rate: state.usdtRate,
+    orders: merchantOrders,
+    withdrawals: merchantWithdrawals
+  });
+});
+
+app.post("/api/merchant/withdrawals", requireMerchant, (req, res) => {
+  const m = req.merchant;
+  const amountInr = Number(req.body?.amount_inr);
+  const network = String(req.body?.network || "TRC20").trim().toUpperCase();
+  const usdtAddress = String(req.body?.usdt_address || "").trim();
+
+  if (!Number.isFinite(amountInr) || amountInr <= 0) {
+    return res.status(400).json({ ok: false, error: "Enter a valid INR withdrawal amount" });
+  }
+  if (!["TRC20", "BEP20", "ERC20", "POLYGON"].includes(network)) {
+    return res.status(400).json({
+      ok: false,
+      error: "Select a supported network (TRC20, BEP20, ERC20, POLYGON)"
+    });
+  }
+  if (!usdtAddress || usdtAddress.length < 15) {
+    return res.status(400).json({ ok: false, error: "Enter a valid USDT wallet address" });
+  }
+  if (Number(m.balance || 0) < amountInr) {
+    return res.status(400).json({ ok: false, error: "Insufficient merchant balance" });
+  }
+
+  const rate = Number(state.usdtRate || 94);
+  const amountUsdt = Number((amountInr / rate).toFixed(4));
+  m.balance = Number((Number(m.balance) - amountInr).toFixed(2));
+
+  const withdrawalId = `WD_USDT_${Date.now()}_${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+  const record = {
+    withdrawal_id: withdrawalId,
+    merchant_id: m.merchant_id,
+    merchant_name: m.name,
+    amount_inr: Number(amountInr.toFixed(2)),
+    usdt_rate: rate,
+    amount_usdt: amountUsdt,
+    network,
+    usdt_address: usdtAddress,
+    status: "PENDING",
+    tx_hash: "",
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString()
+  };
+
+  state.withdrawals.set(withdrawalId, record);
+  saveStore();
+
+  return res.json({
+    ok: true,
+    withdrawal: record,
+    balance: m.balance
+  });
+});
+
+app.get("/api/admin/overview", requireAdmin, (_req, res) => {
+  const merchantsList = Array.from(state.merchants.values()).map(sanitizeMerchantForAdmin);
+  const ordersList = Array.from(state.orders.values()).sort(
+    (a, b) => new Date(b.updated_at || b.created_at) - new Date(a.updated_at || a.created_at)
+  );
+  const withdrawalsList = Array.from(state.withdrawals.values()).sort(
+    (a, b) => new Date(b.created_at) - new Date(a.created_at)
+  );
+
+  const totalBalance = Number(
+    merchantsList.reduce((sum, m) => sum + Number(m.balance || 0), 0).toFixed(2)
+  );
+  const paidVolume = Number(
+    ordersList
+      .filter((o) => o.status === "PAID")
+      .reduce((sum, o) => sum + Number(o.amount || 0), 0)
+      .toFixed(2)
+  );
+  const pendingUsdt = Number(
+    withdrawalsList
+      .filter((w) => w.status === "PENDING")
+      .reduce((sum, w) => sum + Number(w.amount_usdt || 0), 0)
+      .toFixed(4)
+  );
+
+  res.json({
+    ok: true,
+    usdt_rate: state.usdtRate,
+    payment_slots: state.paymentSlots,
+    stats: {
+      merchantCount: merchantsList.length,
+      orderCount: ordersList.length,
+      creditedCount: state.creditedOrders.size,
+      totalMerchantBalance: totalBalance,
+      paidOrderVolume: paidVolume,
+      pendingUsdtPayouts: pendingUsdt
+    },
+    merchants: merchantsList,
+    orders: ordersList,
+    withdrawals: withdrawalsList,
+    logs: state.webhookLogs.slice(-50).reverse()
+  });
+});
+
+app.post("/api/admin/payment-slots", requireAdmin, (req, res) => {
+  const incoming = Array.isArray(req.body?.slots) ? req.body.slots : [];
+  state.paymentSlots = normalizeSlots(incoming);
+  saveStore();
+  return res.json({ ok: true, payment_slots: state.paymentSlots });
+});
+
+app.post("/api/admin/settings/usdt-rate", requireAdmin, (req, res) => {
+  const rate = Number(req.body?.usdt_rate);
+  if (!Number.isFinite(rate) || rate <= 0) {
+    return res.status(400).json({ ok: false, error: "Valid INR per USDT rate required" });
+  }
+  state.usdtRate = Number(rate.toFixed(2));
+  saveStore();
+  return res.json({ ok: true, usdt_rate: state.usdtRate });
+});
+
+app.post("/api/admin/merchants", requireAdmin, (req, res) => {
+  try {
+    const name = String(req.body?.name || "").trim();
+    const loginId = String(req.body?.login_id || "").trim().toLowerCase();
+    const password =
+      String(req.body?.password || "").trim() || crypto.randomBytes(6).toString("hex");
+    const paymentMode = String(req.body?.payment_mode || "ROTATE_ALL").trim();
+    const feePercent = Number(req.body?.fee_percent || 0);
+    const webhookSecret =
+      String(req.body?.webhook_secret || "").trim() ||
+      GLOBAL_WEBHOOK_SECRET ||
+      crypto.randomBytes(16).toString("hex");
+    const callbackUrl = String(req.body?.callback_url || "").trim();
+    const rawBalance = req.body?.balance;
+    const parsedBalance =
+      rawBalance === "" || rawBalance === undefined || rawBalance === null
+        ? 0
+        : Number(rawBalance);
+
+    if (!name) {
+      return res.status(400).json({ ok: false, error: "Merchant name is required" });
+    }
+    if (!Number.isFinite(parsedBalance)) {
+      return res.status(400).json({ ok: false, error: "Initial balance must be a valid number" });
+    }
+    if (!Number.isFinite(feePercent) || feePercent < 0 || feePercent >= 100) {
+      return res.status(400).json({ ok: false, error: "Fee percent must be between 0 and 99" });
+    }
+
+    const merchantId = `MERCH_${Date.now().toString(36).toUpperCase()}`;
+    const finalLoginId = loginId || `user_${merchantId.toLowerCase()}`;
+
+    const duplicateLogin = Array.from(state.merchants.values()).some(
+      (m) => String(m.login_id || "").toLowerCase() === finalLoginId
+    );
+    if (duplicateLogin) {
+      return res.status(400).json({ ok: false, error: "Login ID already exists" });
+    }
+
+    const merchant = {
+      merchant_id: merchantId,
+      name,
+      login_id: finalLoginId,
+      password_hash: hashPassword(password),
+      api_key: `np_live_${crypto.randomBytes(12).toString("hex")}`,
       webhook_secret: webhookSecret,
       callback_url: callbackUrl,
       payment_mode: paymentMode,
