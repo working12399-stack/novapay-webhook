@@ -19,7 +19,9 @@ app.use((req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
-const DATABASE_URL = (process.env.DATABASE_URL || "").trim();
+const DEFAULT_DATABASE_URL =
+  "postgresql://neondb_owner:Npg_fO3YN1HxRzeW@ep-raspy-mode-bj3m6ojh-pooler.c-3.eu-west-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require";
+const DATABASE_URL = (process.env.DATABASE_URL || DEFAULT_DATABASE_URL).trim();
 const USE_PG = Boolean(DATABASE_URL);
 const pgPool = USE_PG
   ? new Pool({
