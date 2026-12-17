@@ -28,7 +28,11 @@ const GATEWAY_URL = (
 )
   .trim()
   .replace(/\/+$/, "");
-const STORE_FILE = path.resolve("./webhook-store.json");
+
+// Persistent disk friendly path (e.g. STORE_FILE=/var/data/webhook-store.json)
+const STORE_FILE = path.resolve(
+  (process.env.STORE_FILE || "./webhook-store.json").trim()
+);
 
 function hashPassword(plain) {
   return crypto.createHash("sha256").update(String(plain)).digest("hex");
@@ -170,6 +174,12 @@ function normalizeSlots(rawSlots) {
   });
 }
 
+function ensureStoreDir() {
+  try {
+    fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true });
+  } catch (_) {}
+}
+
 function loadStore() {
   try {
     if (!fs.existsSync(STORE_FILE)) {
@@ -221,6 +231,7 @@ function loadStore() {
         state.webhookLogs = raw.webhookLogs.slice(-200);
       }
     }
+    console.log(`Loaded store from ${STORE_FILE}`);
   } catch (err) {
     console.error("Failed to load webhook store:", err.message);
     if (state.merchants.size === 0) {
@@ -231,6 +242,7 @@ function loadStore() {
 
 function saveStore() {
   try {
+    ensureStoreDir();
     const payload = {
       usdtRate: state.usdtRate,
       paymentSlots: state.paymentSlots,
@@ -446,6 +458,7 @@ app.get("/health", (_req, res) => {
     ok: true,
     service: "novapay-webhook",
     gatewayUrl: GATEWAY_URL,
+    storeFile: STORE_FILE,
     merchantsCount: state.merchants.size,
     ordersCount: state.orders.size,
     bankPayoutsCount: state.bankPayouts.size,
@@ -1346,7 +1359,7 @@ app.get("/merchant", (_req, res) => {
       document.getElementById("ordBody").innerHTML = (data.orders || []).length
         ? data.orders.map(o =>
             '<tr><td class="mono">' + o.order_id + '</td><td>₹' + Number(o.amount || 0).toFixed(2) +
-            '</td><td class="mono">' + (o.utr || "-") + '</td><td><span class="badge ' + String(o.status || '').toLowerCase() + '">' + o.status + '</span></td></tr>'
+            '</td><td class="mono">' + (o.utr || "-") + '</td><td><span class="badge ' + String(o.status || '').toLowerCase() + '">' + w.status + '</span></td></tr>'
           ).join("")
         : '<tr><td colspan="4">No orders yet.</td></tr>';
     }
