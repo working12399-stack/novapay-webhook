@@ -2,7 +2,9 @@ import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
+import pg from "pg";
 
+const { Pool } = pg;
 const app = express();
 app.use(express.json({ limit: "5mb" }));
 app.use(express.urlencoded({ extended: true, limit: "5mb" }));
@@ -17,6 +19,15 @@ app.use((req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
+const DATABASE_URL = (process.env.DATABASE_URL || "").trim();
+const USE_PG = Boolean(DATABASE_URL);
+const pgPool = USE_PG
+  ? new Pool({
+      connectionString: DATABASE_URL,
+      ssl: { rejectUnauthorized: false }
+    })
+  : null;
+
 const GLOBAL_WEBHOOK_SECRET = (process.env.WEBHOOK_SECRET || "").trim();
 const ADMIN_PASSKEY = (process.env.ADMIN_PASSKEY || "").trim();
 const DEFAULT_UPI_ID = (process.env.DEFAULT_UPI_ID || "novopay@upi").trim();
@@ -29,7 +40,6 @@ const GATEWAY_URL = (
   .trim()
   .replace(/\/+$/, "");
 
-// Persistent disk friendly path (e.g. STORE_FILE=/var/data/webhook-store.json)
 const STORE_FILE = path.resolve(
   (process.env.STORE_FILE || "./webhook-store.json").trim()
 );
@@ -180,86 +190,138 @@ function ensureStoreDir() {
   } catch (_) {}
 }
 
-function loadStore() {
+function buildStorePayload() {
+  return {
+    usdtRate: state.usdtRate,
+    paymentSlots: state.paymentSlots,
+    merchants: Array.from(state.merchants.values()),
+    orders: Array.from(state.orders.values()),
+    creditedOrders: Array.from(state.creditedOrders),
+    withdrawals: Array.from(state.withdrawals.values()),
+    bankPayouts: Array.from(state.bankPayouts.values()),
+    webhookLogs: state.webhookLogs.slice(-200)
+  };
+}
+
+function hydrateFromObject(raw) {
+  if (!raw || typeof raw !== "object") return;
+  if (Number(raw.usdtRate) > 0) state.usdtRate = Number(raw.usdtRate);
+  state.paymentSlots = normalizeSlots(raw.paymentSlots);
+
+  if (Array.isArray(raw.merchants) && raw.merchants.length > 0) {
+    state.merchants.clear();
+    for (const m of raw.merchants) {
+      if (m && m.merchant_id) {
+        state.merchants.set(m.merchant_id, {
+          ...m,
+          login_id: m.login_id || m.merchant_id.toLowerCase(),
+          password_hash: m.password_hash || hashPassword("merchant123"),
+          payment_mode: m.payment_mode || "ROTATE_ALL",
+          fee_percent: Number(m.fee_percent || 0),
+          balance: Number(m.balance || 0)
+        });
+      }
+    }
+  } else if (state.merchants.size === 0) {
+    state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant });
+  }
+
+  if (Array.isArray(raw.orders)) {
+    state.orders.clear();
+    for (const o of raw.orders) {
+      if (o && o.order_id) state.orders.set(o.order_id, o);
+    }
+  }
+  if (Array.isArray(raw.creditedOrders)) {
+    state.creditedOrders.clear();
+    for (const id of raw.creditedOrders) state.creditedOrders.add(id);
+  }
+  if (Array.isArray(raw.withdrawals)) {
+    state.withdrawals.clear();
+    for (const w of raw.withdrawals) {
+      if (w && w.withdrawal_id) state.withdrawals.set(w.withdrawal_id, w);
+    }
+  }
+  if (Array.isArray(raw.bankPayouts)) {
+    state.bankPayouts.clear();
+    for (const p of raw.bankPayouts) {
+      if (p && p.payout_id) state.bankPayouts.set(p.payout_id, p);
+    }
+  }
+  if (Array.isArray(raw.webhookLogs)) {
+    state.webhookLogs = raw.webhookLogs.slice(-200);
+  }
+}
+
+function loadStoreJson() {
   try {
     if (!fs.existsSync(STORE_FILE)) {
       state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant });
-      saveStore();
+      saveStoreJson();
       return;
     }
     const raw = JSON.parse(fs.readFileSync(STORE_FILE, "utf8"));
-    if (raw && typeof raw === "object") {
-      if (Number(raw.usdtRate) > 0) state.usdtRate = Number(raw.usdtRate);
-      state.paymentSlots = normalizeSlots(raw.paymentSlots);
-
-      if (Array.isArray(raw.merchants) && raw.merchants.length > 0) {
-        for (const m of raw.merchants) {
-          if (m && m.merchant_id) {
-            state.merchants.set(m.merchant_id, {
-              ...m,
-              login_id: m.login_id || m.merchant_id.toLowerCase(),
-              password_hash: m.password_hash || hashPassword("merchant123"),
-              payment_mode: m.payment_mode || "ROTATE_ALL",
-              fee_percent: Number(m.fee_percent || 0),
-              balance: Number(m.balance || 0)
-            });
-          }
-        }
-      } else {
-        state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant });
-      }
-
-      if (Array.isArray(raw.orders)) {
-        for (const o of raw.orders) {
-          if (o && o.order_id) state.orders.set(o.order_id, o);
-        }
-      }
-      if (Array.isArray(raw.creditedOrders)) {
-        for (const id of raw.creditedOrders) state.creditedOrders.add(id);
-      }
-      if (Array.isArray(raw.withdrawals)) {
-        for (const w of raw.withdrawals) {
-          if (w && w.withdrawal_id) state.withdrawals.set(w.withdrawal_id, w);
-        }
-      }
-      if (Array.isArray(raw.bankPayouts)) {
-        for (const p of raw.bankPayouts) {
-          if (p && p.payout_id) state.bankPayouts.set(p.payout_id, p);
-        }
-      }
-      if (Array.isArray(raw.webhookLogs)) {
-        state.webhookLogs = raw.webhookLogs.slice(-200);
-      }
-    }
-    console.log(`Loaded store from ${STORE_FILE}`);
+    hydrateFromObject(raw);
+    console.log(`Loaded webhook store from ${STORE_FILE}`);
   } catch (err) {
-    console.error("Failed to load webhook store:", err.message);
+    console.error("Failed to load webhook JSON store:", err.message);
     if (state.merchants.size === 0) {
       state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant });
     }
   }
 }
 
-function saveStore() {
+function saveStoreJson() {
   try {
     ensureStoreDir();
-    const payload = {
-      usdtRate: state.usdtRate,
-      paymentSlots: state.paymentSlots,
-      merchants: Array.from(state.merchants.values()),
-      orders: Array.from(state.orders.values()),
-      creditedOrders: Array.from(state.creditedOrders),
-      withdrawals: Array.from(state.withdrawals.values()),
-      bankPayouts: Array.from(state.bankPayouts.values()),
-      webhookLogs: state.webhookLogs.slice(-200)
-    };
-    fs.writeFileSync(STORE_FILE, JSON.stringify(payload, null, 2));
+    fs.writeFileSync(STORE_FILE, JSON.stringify(buildStorePayload(), null, 2));
   } catch (err) {
-    console.error("Failed to save webhook store:", err.message);
+    console.error("Failed to save webhook JSON store:", err.message);
   }
 }
 
-loadStore();
+async function initWebhookStorage() {
+  if (!USE_PG) {
+    loadStoreJson();
+    return;
+  }
+
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS webhook_store (
+      id INTEGER PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+
+  const res = await pgPool.query("SELECT data FROM webhook_store WHERE id = 1");
+  if (res.rows[0]?.data) {
+    hydrateFromObject(res.rows[0].data);
+    console.log("Loaded webhook store from PostgreSQL");
+  } else {
+    state.merchants.set(defaultMerchant.merchant_id, { ...defaultMerchant });
+    await saveStore();
+    console.log("Seeded initial webhook store in PostgreSQL");
+  }
+}
+
+async function saveStore() {
+  const payload = buildStorePayload();
+  if (!USE_PG) {
+    saveStoreJson();
+    return;
+  }
+  try {
+    await pgPool.query(
+      `INSERT INTO webhook_store (id, data, updated_at)
+       VALUES (1, $1::jsonb, NOW())
+       ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+      [JSON.stringify(payload)]
+    );
+  } catch (err) {
+    console.error("Failed to save webhook store to PostgreSQL:", err.message);
+  }
+}
 
 function pickPaymentOptionForMerchant(merchantId, requestedSlotId = "") {
   const activeSlots = state.paymentSlots.filter((s) => s.active && (s.upi_id || s.qr_url));
@@ -367,7 +429,7 @@ function findMatchingMerchant(payload, req) {
   return null;
 }
 
-function recordWebhookLog(entry) {
+async function recordWebhookLog(entry) {
   state.webhookLogs.push({
     id: `LOG_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`,
     timestamp: new Date().toISOString(),
@@ -376,7 +438,7 @@ function recordWebhookLog(entry) {
   if (state.webhookLogs.length > 200) {
     state.webhookLogs = state.webhookLogs.slice(-200);
   }
-  saveStore();
+  await saveStore();
 }
 
 function requireAdmin(req, res, next) {
@@ -457,6 +519,7 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "novapay-webhook",
+    storageEngine: USE_PG ? "postgresql" : "json_file",
     gatewayUrl: GATEWAY_URL,
     storeFile: STORE_FILE,
     merchantsCount: state.merchants.size,
@@ -466,12 +529,12 @@ app.get("/health", (_req, res) => {
   });
 });
 
-app.get("/api/payment-options", (req, res) => {
+app.get("/api/payment-options", async (req, res) => {
   const merchantId = String(req.query.merchant_id || "MERCH_DEFAULT").trim();
   const slotId = String(req.query.slot_id || "").trim();
   const option = pickPaymentOptionForMerchant(merchantId, slotId);
   const activeOptions = state.paymentSlots.filter((s) => s.active && (s.upi_id || s.qr_url));
-  saveStore();
+  await saveStore();
   return res.json({
     ok: true,
     merchant_id: merchantId,
@@ -483,11 +546,10 @@ app.get("/api/payment-options", (req, res) => {
 app.post("/webhooks/novapay", async (req, res) => {
   const body = req.body || {};
 
-  // Handle payout status callbacks forwarded from gateway
   if (body.event === "payout.status") {
     const hasSecret = Boolean(GLOBAL_WEBHOOK_SECRET);
     if (hasSecret && !verifySignatureWithSecret(body, GLOBAL_WEBHOOK_SECRET).valid) {
-      recordWebhookLog({
+      await recordWebhookLog({
         type: "inbound_payout_webhook",
         status: 401,
         ok: false,
@@ -541,9 +603,9 @@ app.post("/webhooks/novapay", async (req, res) => {
     };
 
     state.bankPayouts.set(updatedPayout.payout_id, updatedPayout);
-    saveStore();
+    await saveStore();
 
-    recordWebhookLog({
+    await recordWebhookLog({
       type: "inbound_payout_webhook",
       status: 200,
       ok: true,
@@ -562,7 +624,7 @@ app.post("/webhooks/novapay", async (req, res) => {
     Array.from(state.merchants.values()).some((m) => Boolean(m.webhook_secret));
 
   if (hasAnySecretConfigured && !matchedMerchant) {
-    recordWebhookLog({
+    await recordWebhookLog({
       type: "inbound_webhook",
       status: 401,
       ok: false,
@@ -601,11 +663,11 @@ app.post("/webhooks/novapay", async (req, res) => {
 
   const creditResult = creditOrderIfPaid(record, merchant);
   state.orders.set(order_id, record);
-  saveStore();
+  await saveStore();
 
   const forwardResult = await forwardMerchantCallback(merchant, record);
 
-  recordWebhookLog({
+  await recordWebhookLog({
     type: "inbound_webhook",
     status: 200,
     ok: true,
@@ -624,7 +686,7 @@ app.post("/webhooks/novapay", async (req, res) => {
   });
 });
 
-app.post("/api/orders/:orderId/utr", (req, res) => {
+app.post("/api/orders/:orderId/utr", async (req, res) => {
   const orderId = String(req.params.orderId || "").trim();
   const utr = String(req.body?.utr || "").trim();
   if (!orderId) {
@@ -640,7 +702,7 @@ app.post("/api/orders/:orderId/utr", (req, res) => {
     if (!order.utr) order.utr = utr;
     order.updated_at = new Date().toISOString();
     state.orders.set(orderId, order);
-    saveStore();
+    await saveStore();
   }
 
   return res.json({ ok: true, order_id: orderId, utr });
@@ -701,7 +763,7 @@ app.post("/api/admin/payouts", requireAdmin, async (req, res) => {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || data?.code !== 200 || !data?.data) {
       const msg = data?.message || data?.error || "Gateway payout failed";
-      recordWebhookLog({
+      await recordWebhookLog({
         type: "admin_bank_payout_error",
         status: resp.status || 502,
         ok: false,
@@ -739,7 +801,7 @@ app.post("/api/admin/payouts", requireAdmin, async (req, res) => {
     };
 
     state.bankPayouts.set(payoutRecord.payout_id, payoutRecord);
-    recordWebhookLog({
+    await recordWebhookLog({
       type: "admin_bank_payout_create",
       status: 200,
       ok: true,
@@ -788,7 +850,7 @@ app.get("/api/admin/payouts/:payoutId/refresh", requireAdmin, async (req, res) =
     };
 
     state.bankPayouts.set(id, updated);
-    saveStore();
+    await saveStore();
     return res.json({ ok: true, payout: updated });
   } catch (err) {
     return res.status(502).json({ ok: false, error: err.message });
@@ -839,7 +901,7 @@ app.post("/api/admin/reconcile-statement", requireAdmin, async (req, res) => {
     });
   }
 
-  saveStore();
+  await saveStore();
   return res.json({
     ok: true,
     matched_count: matched.length,
@@ -894,7 +956,7 @@ app.get("/api/merchant/dashboard", requireMerchant, (req, res) => {
   });
 });
 
-app.post("/api/merchant/withdrawals", requireMerchant, (req, res) => {
+app.post("/api/merchant/withdrawals", requireMerchant, async (req, res) => {
   const m = req.merchant;
   const amountInr = Number(req.body?.amount_inr);
   const network = String(req.body?.network || "TRC20").trim().toUpperCase();
@@ -937,7 +999,7 @@ app.post("/api/merchant/withdrawals", requireMerchant, (req, res) => {
   };
 
   state.withdrawals.set(withdrawalId, record);
-  saveStore();
+  await saveStore();
 
   return res.json({
     ok: true,
@@ -995,24 +1057,24 @@ app.get("/api/admin/overview", requireAdmin, (_req, res) => {
   });
 });
 
-app.post("/api/admin/payment-slots", requireAdmin, (req, res) => {
+app.post("/api/admin/payment-slots", requireAdmin, async (req, res) => {
   const incoming = Array.isArray(req.body?.slots) ? req.body.slots : [];
   state.paymentSlots = normalizeSlots(incoming);
-  saveStore();
+  await saveStore();
   return res.json({ ok: true, payment_slots: state.paymentSlots });
 });
 
-app.post("/api/admin/settings/usdt-rate", requireAdmin, (req, res) => {
+app.post("/api/admin/settings/usdt-rate", requireAdmin, async (req, res) => {
   const rate = Number(req.body?.usdt_rate);
   if (!Number.isFinite(rate) || rate <= 0) {
     return res.status(400).json({ ok: false, error: "Valid INR per USDT rate required" });
   }
   state.usdtRate = Number(rate.toFixed(2));
-  saveStore();
+  await saveStore();
   return res.json({ ok: true, usdt_rate: state.usdtRate });
 });
 
-app.post("/api/admin/merchants", requireAdmin, (req, res) => {
+app.post("/api/admin/merchants", requireAdmin, async (req, res) => {
   try {
     const name = String(req.body?.name || "").trim();
     const loginId = String(req.body?.login_id || "").trim().toLowerCase();
@@ -1067,7 +1129,7 @@ app.post("/api/admin/merchants", requireAdmin, (req, res) => {
     };
 
     state.merchants.set(merchantId, merchant);
-    saveStore();
+    await saveStore();
     return res.status(200).json({
       ok: true,
       merchant: sanitizeMerchantForAdmin(merchant),
@@ -1079,7 +1141,7 @@ app.post("/api/admin/merchants", requireAdmin, (req, res) => {
   }
 });
 
-app.post("/api/admin/withdrawals/:withdrawalId/mark-paid", requireAdmin, (req, res) => {
+app.post("/api/admin/withdrawals/:withdrawalId/mark-paid", requireAdmin, async (req, res) => {
   const id = String(req.params.withdrawalId || "").trim();
   const txHash = String(req.body?.tx_hash || "").trim();
   const w = state.withdrawals.get(id);
@@ -1091,11 +1153,11 @@ app.post("/api/admin/withdrawals/:withdrawalId/mark-paid", requireAdmin, (req, r
   w.tx_hash = txHash;
   w.updated_at = new Date().toISOString();
   state.withdrawals.set(id, w);
-  saveStore();
+  await saveStore();
   return res.json({ ok: true, withdrawal: w });
 });
 
-app.post("/api/admin/withdrawals/:withdrawalId/reject", requireAdmin, (req, res) => {
+app.post("/api/admin/withdrawals/:withdrawalId/reject", requireAdmin, async (req, res) => {
   const id = String(req.params.withdrawalId || "").trim();
   const reason = String(req.body?.reason || "Rejected by admin").trim();
   const w = state.withdrawals.get(id);
@@ -1112,7 +1174,7 @@ app.post("/api/admin/withdrawals/:withdrawalId/reject", requireAdmin, (req, res)
   w.reject_reason = reason;
   w.updated_at = new Date().toISOString();
   state.withdrawals.set(id, w);
-  saveStore();
+  await saveStore();
   return res.json({ ok: true, withdrawal: w, merchant_balance: m?.balance ?? null });
 });
 
@@ -1136,10 +1198,10 @@ app.post("/api/admin/orders/:orderId/settle", requireAdmin, async (req, res) => 
 
   creditOrderIfPaid(order, merchant);
   state.orders.set(orderId, order);
-  saveStore();
+  await saveStore();
 
   const forwardResult = await forwardMerchantCallback(merchant, order);
-  recordWebhookLog({
+  await recordWebhookLog({
     type: "admin_manual_settle",
     status: 200,
     ok: true,
@@ -1164,7 +1226,7 @@ app.post("/api/admin/orders/:orderId/replay", requireAdmin, async (req, res) => 
     defaultMerchant;
 
   const forwardResult = await forwardMerchantCallback(merchant, order);
-  recordWebhookLog({
+  await recordWebhookLog({
     type: "admin_webhook_replay",
     status: 200,
     ok: true,
@@ -1359,7 +1421,7 @@ app.get("/merchant", (_req, res) => {
       document.getElementById("ordBody").innerHTML = (data.orders || []).length
         ? data.orders.map(o =>
             '<tr><td class="mono">' + o.order_id + '</td><td>₹' + Number(o.amount || 0).toFixed(2) +
-            '</td><td class="mono">' + (o.utr || "-") + '</td><td><span class="badge ' + String(o.status || '').toLowerCase() + '">' + w.status + '</span></td></tr>'
+            '</td><td class="mono">' + (o.utr || "-") + '</td><td><span class="badge ' + String(o.status || '').toLowerCase() + '">' + o.status + '</span></td></tr>'
           ).join("")
         : '<tr><td colspan="4">No orders yet.</td></tr>';
     }
@@ -1799,6 +1861,13 @@ app.get("/admin", (_req, res) => {
 </html>`);
 });
 
-app.listen(PORT, () => {
-  console.log("NovoPay webhook & merchant server running on port " + PORT);
-});
+initWebhookStorage()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log("NovoPay webhook & merchant server running on port " + PORT);
+    });
+  })
+  .catch((err) => {
+    console.error("Webhook storage initialization failed:", err);
+    process.exit(1);
+  });
