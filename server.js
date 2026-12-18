@@ -1217,6 +1217,7 @@ app.post("/api/admin/orders/:orderId/settle", requireAdmin, async (req, res) => 
 app.post("/api/admin/orders/force-settle", requireAdmin, async (req, res) => {
   const orderId = String(req.body?.order_id || "").trim();
   const utr = String(req.body?.utr || "").trim();
+  const requestedMerchantId = String(req.body?.merchant_id || "").trim();
   if (!orderId) return res.status(400).json({ ok: false, error: "order_id required" });
 
   let order = state.orders.get(orderId);
@@ -1228,10 +1229,11 @@ app.post("/api/admin/orders/force-settle", requireAdmin, async (req, res) => {
       const data = await resp.json().catch(() => null);
       const gw = data?.data;
       if (gw?.order_id) {
+        const initialMerchantId = requestedMerchantId || gw.merchant_id || defaultMerchant.merchant_id;
         order = {
           order_id: gw.order_id,
-          merchant_id: gw.merchant_id || defaultMerchant.merchant_id,
-          merchant_name: state.merchants.get(gw.merchant_id)?.name || defaultMerchant.name,
+          merchant_id: initialMerchantId,
+          merchant_name: state.merchants.get(initialMerchantId)?.name || defaultMerchant.name,
           merchant_order_id: gw.merchant_order_id || gw.order_id,
           status: "PENDING",
           amount: Number(gw.amount || 0),
@@ -1248,14 +1250,14 @@ app.post("/api/admin/orders/force-settle", requireAdmin, async (req, res) => {
 
   if (!order) return res.status(404).json({ ok: false, error: "Order not found on webhook or gateway" });
 
+  const merchantIdToUse = requestedMerchantId || order.merchant_id || defaultMerchant.merchant_id;
+  const merchant = state.merchants.get(merchantIdToUse) || defaultMerchant;
+  order.merchant_id = merchant.merchant_id;
+  order.merchant_name = merchant.name;
+
   order.status = "PAID";
   if (utr) order.utr = utr;
   order.updated_at = new Date().toISOString();
-
-  const merchant =
-    state.merchants.get(order.merchant_id) ||
-    state.merchants.get(defaultMerchant.merchant_id) ||
-    defaultMerchant;
 
   creditOrderIfPaid(order, merchant);
   state.orders.set(orderId, order);
