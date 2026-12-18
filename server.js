@@ -461,31 +461,81 @@ function creditOrderIfPaid(orderRecord, merchant) {
   };
 }
 
-async function forwardMerchantCallback(merchant, orderRecord) {
+async function deliverMerchantCallbackWithRetry(merchant, orderRecord, maxAttempts = 3) {
   if (!merchant || !merchant.callback_url) {
-    return { forwarded: false, reason: "no_callback_url" };
+    return { forwarded: false, reason: "no_callback_url", attempts: [] };
   }
-  const outboundBody = {
-    order_id: orderRecord.order_id,
-    merchant_order_id: orderRecord.merchant_order_id,
-    merchant_id: merchant.merchant_id,
-    amount: Number(orderRecord.amount || 0).toFixed(2),
-    status: orderRecord.status,
-    utr: orderRecord.utr || ""
-  };
-  outboundBody.sign = signPayload(outboundBody, merchant.webhook_secret || GLOBAL_WEBHOOK_SECRET);
 
-  try {
-    const resp = await fetch(merchant.callback_url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(outboundBody)
-    });
-    const text = await resp.text();
-    return { forwarded: true, status: resp.status, body: text.slice(0, 300) };
-  } catch (err) {
-    return { forwarded: false, error: err.message };
+  const secret = merchant.webhook_secret || GLOBAL_WEBHOOK_SECRET;
+  const eventId = `EVT_${orderRecord.order_id}_${orderRecord.status}`;
+  const attempts = [];
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const started = Date.now();
+    const outboundBody = {
+      event: orderRecord.status === "PAID" ? "order.paid" : "order.status",
+      event_id: eventId,
+      timestamp: new Date().toISOString(),
+      order_id: orderRecord.order_id,
+      merchant_order_id: orderRecord.merchant_order_id,
+      merchant_id: merchant.merchant_id,
+      amount: Number(orderRecord.amount || 0).toFixed(2),
+      status: orderRecord.status,
+      utr: orderRecord.utr || ""
+    };
+    outboundBody.sign = signPayload(outboundBody, secret);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+
+    try {
+      const resp = await fetch(merchant.callback_url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-webhook-event-id": eventId,
+          "x-webhook-signature": outboundBody.sign
+        },
+        body: JSON.stringify(outboundBody),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+
+      const text = await resp.text();
+      const entry = {
+        attempt,
+        ok: resp.ok,
+        status: resp.status,
+        latency_ms: Date.now() - started,
+        body: text.slice(0, 300)
+      };
+      attempts.push(entry);
+
+      if (resp.ok) {
+        return { forwarded: true, event_id: eventId, ...entry, attempts };
+      }
+    } catch (err) {
+      clearTimeout(timer);
+      attempts.push({
+        attempt,
+        ok: false,
+        status: 0,
+        latency_ms: Date.now() - started,
+        error: err.name === "AbortError" ? "timeout_8000ms" : err.message
+      });
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise((r) => setTimeout(r, attempt * 1500));
+    }
   }
+
+  const last = attempts[attempts.length - 1] || {};
+  return { forwarded: false, event_id: eventId, ...last, attempts };
+}
+
+async function forwardMerchantCallback(merchant, orderRecord) {
+  return deliverMerchantCallbackWithRetry(merchant, orderRecord, 3);
 }
 
 app.get("/health", (_req, res) => {
@@ -1149,6 +1199,32 @@ app.post("/api/admin/merchants", requireAdmin, async (req, res) => {
     console.error("Create merchant error:", err);
     return res.status(500).json({ ok: false, error: err.message || "Failed to create merchant" });
   }
+});
+
+app.patch("/api/admin/merchants/:merchantId", requireAdmin, async (req, res) => {
+  const merchantId = String(req.params.merchantId || "").trim();
+  const merchant = state.merchants.get(merchantId);
+  if (!merchant) return res.status(404).json({ ok: false, error: "Merchant not found" });
+
+  if (req.body?.callback_url !== undefined) {
+    merchant.callback_url = String(req.body.callback_url || "").trim();
+  }
+  if (req.body?.webhook_secret !== undefined && String(req.body.webhook_secret).trim()) {
+    merchant.webhook_secret = String(req.body.webhook_secret).trim();
+  }
+  if (req.body?.payment_mode !== undefined && String(req.body.payment_mode).trim()) {
+    merchant.payment_mode = String(req.body.payment_mode).trim();
+  }
+  if (req.body?.fee_percent !== undefined && Number.isFinite(Number(req.body.fee_percent))) {
+    merchant.fee_percent = Number(req.body.fee_percent);
+  }
+  if (req.body?.active !== undefined) {
+    merchant.active = Boolean(req.body.active);
+  }
+
+  state.merchants.set(merchantId, merchant);
+  await saveStore();
+  return res.json({ ok: true, merchant: sanitizeMerchantForAdmin(merchant) });
 });
 
 app.post("/api/admin/withdrawals/:withdrawalId/mark-paid", requireAdmin, async (req, res) => {
