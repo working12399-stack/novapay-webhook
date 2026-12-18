@@ -13,7 +13,7 @@ app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
   res.header(
     "Access-Control-Allow-Headers",
-    "Content-Type, x-admin-key, x-api-key, x-merchant-token"
+    "Content-Type, x-admin-key, x-api-key, x-merchant-token, x-webhook-signature"
   );
   next();
 });
@@ -52,46 +52,11 @@ function hashPassword(plain) {
 
 function createDefaultSlots() {
   return [
-    {
-      slot_id: "SLOT_1",
-      label: "Option 1",
-      type: "DYNAMIC_QR",
-      upi_id: DEFAULT_UPI_ID,
-      qr_url: "",
-      active: true
-    },
-    {
-      slot_id: "SLOT_2",
-      label: "Option 2",
-      type: "INTENT_QR",
-      upi_id: "",
-      qr_url: "",
-      active: false
-    },
-    {
-      slot_id: "SLOT_3",
-      label: "Option 3",
-      type: "DYNAMIC_QR",
-      upi_id: "",
-      qr_url: "",
-      active: false
-    },
-    {
-      slot_id: "SLOT_4",
-      label: "Option 4",
-      type: "STATIC_QR",
-      upi_id: "",
-      qr_url: "",
-      active: false
-    },
-    {
-      slot_id: "SLOT_5",
-      label: "Option 5",
-      type: "DYNAMIC_QR",
-      upi_id: "",
-      qr_url: "",
-      active: false
-    }
+    { slot_id: "SLOT_1", label: "Option 1", type: "DYNAMIC_QR", upi_id: DEFAULT_UPI_ID, qr_url: "", active: true },
+    { slot_id: "SLOT_2", label: "Option 2", type: "INTENT_QR", upi_id: "", qr_url: "", active: false },
+    { slot_id: "SLOT_3", label: "Option 3", type: "DYNAMIC_QR", upi_id: "", qr_url: "", active: false },
+    { slot_id: "SLOT_4", label: "Option 4", type: "STATIC_QR", upi_id: "", qr_url: "", active: false },
+    { slot_id: "SLOT_5", label: "Option 5", type: "DYNAMIC_QR", upi_id: "", qr_url: "", active: false }
   ];
 }
 
@@ -264,7 +229,6 @@ function loadStoreJson() {
     }
     const raw = JSON.parse(fs.readFileSync(STORE_FILE, "utf8"));
     hydrateFromObject(raw);
-    console.log(`Loaded webhook store from ${STORE_FILE}`);
   } catch (err) {
     console.error("Failed to load webhook JSON store:", err.message);
     if (state.merchants.size === 0) {
@@ -337,9 +301,7 @@ function pickPaymentOptionForMerchant(merchantId, requestedSlotId = "") {
 
   if (preferredSlot) {
     const explicit = activeSlots.find((s) => s.slot_id === preferredSlot);
-    if (explicit) {
-      return { ...explicit, upi_id: explicit.upi_id || DEFAULT_UPI_ID };
-    }
+    if (explicit) return { ...explicit, upi_id: explicit.upi_id || DEFAULT_UPI_ID };
   }
 
   if (activeSlots.length > 0) {
@@ -375,26 +337,34 @@ function signPayload(payload, secret) {
   return crypto.createHmac("sha256", secret).update(buildBaseString(payload)).digest("hex");
 }
 
-function verifySignatureWithSecret(payload, secret) {
-  if (!payload || typeof payload.sign !== "string" || !payload.sign.trim() || !secret) {
+function extractProvidedSignature(payload, req) {
+  if (typeof payload?.sign === "string" && payload.sign.trim()) return payload.sign.trim();
+  const headerSig = String(req?.headers?.["x-webhook-signature"] || "").trim();
+  return headerSig;
+}
+
+function verifySignatureWithSecret(payload, secret, providedSign = "") {
+  const sig = String(providedSign || payload?.sign || "").trim();
+  if (!payload || !sig || !secret) {
     return { valid: false, reason: "missing_sign_or_secret" };
   }
   const expectedHex = crypto
     .createHmac("sha256", secret)
     .update(buildBaseString(payload))
     .digest("hex");
-  const actualBuf = Buffer.from(payload.sign.trim(), "utf8");
+  const actualBuf = Buffer.from(sig, "utf8");
   const expectedBuf = Buffer.from(expectedHex, "utf8");
   if (actualBuf.length !== expectedBuf.length) {
-    return { valid: false, reason: "length_mismatch", expectedHex };
+    return { valid: false, reason: "length_mismatch" };
   }
   const valid = crypto.timingSafeEqual(actualBuf, expectedBuf);
-  return { valid, reason: valid ? "ok" : "hash_mismatch", expectedHex };
+  return { valid, reason: valid ? "ok" : "hash_mismatch" };
 }
 
 function findMatchingMerchant(payload, req) {
   const apiKeyHeader = String(req.headers["x-api-key"] || "").trim();
   const explicitMerchantId = String(payload?.merchant_id || req.query?.merchant_id || "").trim();
+  const providedSign = extractProvidedSignature(payload, req);
 
   if (apiKeyHeader) {
     for (const m of state.merchants.values()) {
@@ -406,9 +376,8 @@ function findMatchingMerchant(payload, req) {
     const targetMerchant = state.merchants.get(explicitMerchantId);
     const secretToCheck = targetMerchant.webhook_secret || GLOBAL_WEBHOOK_SECRET;
     if (!secretToCheck) return targetMerchant;
-    const check = verifySignatureWithSecret(payload, secretToCheck);
-    if (check.valid) return targetMerchant;
-    return null;
+    const check = verifySignatureWithSecret(payload, secretToCheck, providedSign);
+    return check.valid ? targetMerchant : null;
   }
 
   const candidateSecrets = [];
@@ -420,7 +389,7 @@ function findMatchingMerchant(payload, req) {
   }
 
   for (const secret of candidateSecrets) {
-    const check = verifySignatureWithSecret(payload, secret);
+    const check = verifySignatureWithSecret(payload, secret, providedSign);
     if (check.valid) {
       for (const m of state.merchants.values()) {
         if (m.webhook_secret === secret) return m;
@@ -531,6 +500,148 @@ app.get("/health", (_req, res) => {
   });
 });
 
+app.get("/pay", (req, res) => {
+  const orderId = String(req.query.order_id || "").trim();
+  const existing = orderId ? state.orders.get(orderId) : null;
+  const merchantId = String(
+    req.query.merchant_id || existing?.merchant_id || "MERCH_DEFAULT"
+  ).trim();
+  const slot = pickPaymentOptionForMerchant(merchantId, String(req.query.slot_id || ""));
+  const amount = Number(req.query.amount ?? existing?.amount ?? 0).toFixed(2);
+  const pa = String(req.query.pa || slot.upi_id || DEFAULT_UPI_ID).trim();
+  const pn = String(req.query.pn || "NovaPay").trim();
+
+  const safeJson = (v) => JSON.stringify(String(v));
+
+  res.type("html").send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Payment</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #f2f4f8; color: #1f2937; min-height: 100vh; }
+    .topbar { background: #4a73f3; color: #fff; text-align: center; padding: 16px; font-size: 20px; font-weight: 600; }
+    .container { max-width: 440px; margin: 16px auto; padding: 0 14px; display: flex; flex-direction: column; gap: 16px; }
+    .card { background: #fff; border-radius: 14px; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.05); }
+    .amount-label { color: #6b7280; font-size: 14px; margin-bottom: 6px; }
+    .amount-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    .amount { color: #2b67c4; font-size: 32px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .badge { padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: 0.4px; }
+    .badge-pending { background: #fef3c7; color: #92400e; }
+    .badge-paid { background: #d1fae5; color: #065f46; }
+    .badge-failed { background: #fee2e2; color: #991b1b; }
+    .order-id { color: #4b5563; font-size: 13px; word-break: break-all; }
+    .method-title { color: #6b7280; font-size: 15px; margin-bottom: 16px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .upi-btn {
+      display: flex; align-items: center; justify-content: space-between;
+      background: #fff; border: 1px solid #e5e7eb; border-radius: 12px;
+      padding: 14px 12px; color: #111827; font-weight: 600; font-size: 15px; cursor: pointer;
+    }
+    .upi-btn:active { transform: scale(0.98); border-color: #4a73f3; }
+    .divider { border: none; border-top: 2px dashed #fda4af; margin: 18px 0 12px; }
+    .divider-blue { border: none; border-top: 2px dashed #93c5fd; margin-top: 12px; }
+    .notes { color: #dc2626; font-size: 13.5px; font-style: italic; line-height: 1.6; padding-left: 16px; }
+    .status-banner { display: none; text-align: center; padding: 24px 16px; }
+    .poll-note { text-align: center; font-size: 12px; color: #6b7280; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <div class="topbar">Payment</div>
+  <div class="container">
+    <div class="card">
+      <div class="amount-label">Amount Payable</div>
+      <div class="amount-row">
+        <div class="amount" id="amountDisplay">₹ ${amount}</div>
+        <span class="badge badge-pending" id="statusBadge">PENDING</span>
+      </div>
+      <div class="order-id" id="orderIdDisplay">Order ID: ${orderId || "--"}</div>
+    </div>
+
+    <div class="card" id="methodsCard">
+      <div class="method-title">Choose a payment method to pay</div>
+      <div class="grid">
+        <button class="upi-btn" onclick="openUpi('paytm')"><span style="color:#002e6e;">Paytm</span><span>&gt;</span></button>
+        <button class="upi-btn" onclick="openUpi('phonepe')"><span style="color:#5f259f;">PhonePe</span><span>&gt;</span></button>
+        <button class="upi-btn" onclick="openUpi('gpay')"><span style="color:#1a73e8;">G Pay</span><span>&gt;</span></button>
+        <button class="upi-btn" onclick="openUpi('other')"><span>Any UPI</span><span>&gt;</span></button>
+      </div>
+      <hr class="divider" />
+      <ol class="notes">
+        <li>Please make sure you have installed the app</li>
+        <li>Don't pay for the same link repeatedly</li>
+      </ol>
+      <hr class="divider-blue" />
+      <div class="poll-note" id="pollNote">Waiting for payment confirmation...</div>
+    </div>
+
+    <div class="card status-banner" id="paidCard">
+      <h2 style="color:#059669; margin-bottom:6px;">Payment Confirmed</h2>
+      <p id="paidDetails" style="color:#6b7280; font-size:14px;">Your payment has been received successfully.</p>
+    </div>
+  </div>
+  <script>
+    const orderId = ${safeJson(orderId)};
+    const amount = ${safeJson(amount)};
+    const upiQuery = new URLSearchParams({
+      pa: ${safeJson(pa)},
+      pn: ${safeJson(pn)},
+      tr: orderId || "ORDER",
+      tn: "Order " + (orderId || ""),
+      am: amount,
+      cu: "INR"
+    }).toString();
+
+    function openUpi(app) {
+      const schemes = {
+        paytm: "paytmmp://pay?" + upiQuery,
+        phonepe: "phonepe://pay?" + upiQuery,
+        gpay: "tez://upi/pay?" + upiQuery,
+        other: "upi://pay?" + upiQuery
+      };
+      window.location.href = schemes[app] || schemes.other;
+    }
+
+    let pollTimer = null;
+    async function checkStatus() {
+      if (!orderId) return;
+      try {
+        const res = await fetch("/api/order-status/" + encodeURIComponent(orderId), { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        const status = String(data?.order?.status || "").toUpperCase();
+        if (status === "PAID" || status === "SUCCESS") {
+          clearInterval(pollTimer);
+          const badge = document.getElementById("statusBadge");
+          badge.textContent = "PAID";
+          badge.className = "badge badge-paid";
+          document.getElementById("methodsCard").style.display = "none";
+          document.getElementById("paidCard").style.display = "block";
+          if (data.order.utr) {
+            document.getElementById("paidDetails").textContent = "UTR: " + data.order.utr;
+          }
+        } else if (status === "FAILED" || status === "EXPIRED") {
+          clearInterval(pollTimer);
+          const badge = document.getElementById("statusBadge");
+          badge.textContent = status;
+          badge.className = "badge badge-failed";
+          document.getElementById("pollNote").textContent = "Payment " + status.toLowerCase() + ".";
+        }
+      } catch (_) {}
+    }
+
+    pollTimer = setInterval(checkStatus, 3000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") checkStatus();
+    });
+    checkStatus();
+  </script>
+</body>
+</html>`);
+});
+
 app.get("/api/payment-options", async (req, res) => {
   const merchantId = String(req.query.merchant_id || "MERCH_DEFAULT").trim();
   const slotId = String(req.query.slot_id || "").trim();
@@ -549,8 +660,8 @@ app.post("/webhooks/novapay", async (req, res) => {
   const body = req.body || {};
 
   if (body.event === "payout.status") {
-    const hasSecret = Boolean(GLOBAL_WEBHOOK_SECRET);
-    if (hasSecret && !verifySignatureWithSecret(body, GLOBAL_WEBHOOK_SECRET).valid) {
+    const providedSign = extractProvidedSignature(body, req);
+    if (GLOBAL_WEBHOOK_SECRET && !verifySignatureWithSecret(body, GLOBAL_WEBHOOK_SECRET, providedSign).valid) {
       await recordWebhookLog({
         type: "inbound_payout_webhook",
         status: 401,
@@ -584,22 +695,13 @@ app.post("/webhooks/novapay", async (req, res) => {
         created_at: new Date().toISOString()
       }),
       external_order_no: body.external_order_no || existingPayout?.external_order_no || "",
-      account_code: body.account_code
-        ? String(body.account_code).toUpperCase().trim()
-        : existingPayout?.account_code || "",
+      account_code: body.account_code ? String(body.account_code).toUpperCase().trim() : existingPayout?.account_code || "",
       account_number: body.account_number || existingPayout?.account_number || "",
-      amount:
-        body.amount !== undefined
-          ? Number(body.amount).toFixed(2)
-          : existingPayout?.amount || "0.00",
+      amount: body.amount !== undefined ? Number(body.amount).toFixed(2) : existingPayout?.amount || "0.00",
       fee: body.fee !== undefined ? String(body.fee) : existingPayout?.fee || "",
       status: body.status || existingPayout?.status || "PENDING",
-      is_reverse:
-        body.is_reverse !== undefined ? Number(body.is_reverse) : existingPayout?.is_reverse || 0,
-      error_message:
-        body.error_message !== undefined
-          ? String(body.error_message)
-          : existingPayout?.error_message || "",
+      is_reverse: body.is_reverse !== undefined ? Number(body.is_reverse) : existingPayout?.is_reverse || 0,
+      error_message: body.error_message !== undefined ? String(body.error_message) : existingPayout?.error_message || "",
       utr: body.utr || body.identifier || existingPayout?.utr || "",
       updated_at: new Date().toISOString()
     };
@@ -631,7 +733,9 @@ app.post("/webhooks/novapay", async (req, res) => {
       status: 401,
       ok: false,
       order_id: body?.order_id || null,
+      merchant_id: body?.merchant_id || null,
       error: "Invalid webhook signature",
+      signing_base_string: buildBaseString(body),
       payload: body
     });
     return res.status(401).json({ ok: false, error: "Invalid webhook signature" });
@@ -691,12 +795,8 @@ app.post("/webhooks/novapay", async (req, res) => {
 app.post("/api/orders/:orderId/utr", async (req, res) => {
   const orderId = String(req.params.orderId || "").trim();
   const utr = String(req.body?.utr || "").trim();
-  if (!orderId) {
-    return res.status(400).json({ ok: false, error: "Order ID required" });
-  }
-  if (!utr) {
-    return res.json({ ok: true, skipped: true, message: "UTR is optional" });
-  }
+  if (!orderId) return res.status(400).json({ ok: false, error: "Order ID required" });
+  if (!utr) return res.json({ ok: true, skipped: true, message: "UTR is optional" });
 
   const order = state.orders.get(orderId);
   if (order) {
@@ -706,7 +806,6 @@ app.post("/api/orders/:orderId/utr", async (req, res) => {
     state.orders.set(orderId, order);
     await saveStore();
   }
-
   return res.json({ ok: true, order_id: orderId, utr });
 });
 
@@ -727,13 +826,8 @@ app.get("/api/admin/payout-balance", requireAdmin, async (_req, res) => {
 app.post("/api/admin/payouts", requireAdmin, async (req, res) => {
   try {
     const body = req.body || {};
-    const accountNumber = String(body.account_number || body.account_no || "")
-      .replace(/\s+/g, "")
-      .trim();
-    const accountCode = String(body.account_code || body.ifsc || "")
-      .replace(/\s+/g, "")
-      .toUpperCase()
-      .trim();
+    const accountNumber = String(body.account_number || body.account_no || "").replace(/\s+/g, "").trim();
+    const accountCode = String(body.account_code || body.ifsc || "").replace(/\s+/g, "").toUpperCase().trim();
     const amountNum = Number(body.amount);
     const beneficiaryName = String(body.name || body.beneficiary_name || "Beneficiary").trim();
 
@@ -775,11 +869,7 @@ app.post("/api/admin/payouts", requireAdmin, async (req, res) => {
         error: msg,
         response: data
       });
-      return res.status(resp.status >= 400 ? resp.status : 502).json({
-        ok: false,
-        error: msg,
-        raw: data
-      });
+      return res.status(resp.status >= 400 ? resp.status : 502).json({ ok: false, error: msg, raw: data });
     }
 
     const gw = data.data;
@@ -823,19 +913,12 @@ app.get("/api/admin/payouts/:payoutId/refresh", requireAdmin, async (req, res) =
   try {
     const id = String(req.params.payoutId || "").trim();
     const existing = state.bankPayouts.get(id);
-    if (!existing) {
-      return res.status(404).json({ ok: false, error: "Payout not found" });
-    }
+    if (!existing) return res.status(404).json({ ok: false, error: "Payout not found" });
 
-    const resp = await fetch(`${GATEWAY_URL}/api/payout/${encodeURIComponent(id)}`, {
-      cache: "no-store"
-    });
+    const resp = await fetch(`${GATEWAY_URL}/api/payout/${encodeURIComponent(id)}`, { cache: "no-store" });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || data?.code !== 200 || !data?.data) {
-      return res.status(resp.status || 502).json({
-        ok: false,
-        error: data?.message || "Failed to refresh payout status"
-      });
+      return res.status(resp.status || 502).json({ ok: false, error: data?.message || "Failed to refresh payout status" });
     }
 
     const gw = data.data;
@@ -845,8 +928,7 @@ app.get("/api/admin/payouts/:payoutId/refresh", requireAdmin, async (req, res) =
       status: gw.status || existing.status,
       fee: gw.fee !== undefined ? String(gw.fee) : existing.fee || "",
       is_reverse: gw.is_reverse !== undefined ? Number(gw.is_reverse) : existing.is_reverse || 0,
-      error_message:
-        gw.error_message !== undefined ? String(gw.error_message) : existing.error_message || "",
+      error_message: gw.error_message !== undefined ? String(gw.error_message) : existing.error_message || "",
       utr: gw.utr || existing.utr || "",
       updated_at: new Date().toISOString()
     };
@@ -895,21 +977,11 @@ app.post("/api/admin/reconcile-statement", requireAdmin, async (req, res) => {
     creditOrderIfPaid(candidate, merchant);
     state.orders.set(candidate.order_id, candidate);
     const forwardResult = await forwardMerchantCallback(merchant, candidate);
-    matched.push({
-      order_id: candidate.order_id,
-      amount: entryAmt,
-      utr: entryUtr,
-      forward: forwardResult
-    });
+    matched.push({ order_id: candidate.order_id, amount: entryAmt, utr: entryUtr, forward: forwardResult });
   }
 
   await saveStore();
-  return res.json({
-    ok: true,
-    matched_count: matched.length,
-    matched,
-    unmatched_entries: unmatchedEntries
-  });
+  return res.json({ ok: true, matched_count: matched.length, matched, unmatched_entries: unmatchedEntries });
 });
 
 app.post("/api/merchant/login", (req, res) => {
@@ -924,12 +996,8 @@ app.post("/api/merchant/login", (req, res) => {
     (m) => String(m.login_id || "").toLowerCase() === loginId && m.password_hash === passHash
   );
 
-  if (!merchant) {
-    return res.status(401).json({ ok: false, error: "Invalid merchant credentials" });
-  }
-  if (merchant.active === false) {
-    return res.status(403).json({ ok: false, error: "Merchant account disabled" });
-  }
+  if (!merchant) return res.status(401).json({ ok: false, error: "Invalid merchant credentials" });
+  if (merchant.active === false) return res.status(403).json({ ok: false, error: "Merchant account disabled" });
 
   return res.json({
     ok: true,
@@ -951,6 +1019,7 @@ app.get("/api/merchant/dashboard", requireMerchant, (req, res) => {
 
   return res.json({
     ok: true,
+    read_only_orders: true,
     merchant: sanitizeMerchantForSelf(m),
     usdt_rate: state.usdtRate,
     orders: merchantOrders,
@@ -958,56 +1027,14 @@ app.get("/api/merchant/dashboard", requireMerchant, (req, res) => {
   });
 });
 
-app.post("/api/merchant/withdrawals", requireMerchant, async (req, res) => {
+app.get("/api/merchant/webhooks", requireMerchant, (req, res) => {
   const m = req.merchant;
-  const amountInr = Number(req.body?.amount_inr);
-  const network = String(req.body?.network || "TRC20").trim().toUpperCase();
-  const usdtAddress = String(req.body?.usdt_address || "").trim();
-
-  if (!Number.isFinite(amountInr) || amountInr <= 0) {
-    return res.status(400).json({ ok: false, error: "Enter a valid INR withdrawal amount" });
-  }
-  if (!["TRC20", "BEP20", "ERC20", "POLYGON"].includes(network)) {
-    return res.status(400).json({
-      ok: false,
-      error: "Select a supported network (TRC20, BEP20, ERC20, POLYGON)"
-    });
-  }
-  if (!usdtAddress || usdtAddress.length < 15) {
-    return res.status(400).json({ ok: false, error: "Enter a valid USDT wallet address" });
-  }
-  if (Number(m.balance || 0) < amountInr) {
-    return res.status(400).json({ ok: false, error: "Insufficient merchant balance" });
-  }
-
-  const rate = Number(state.usdtRate || 94);
-  const amountUsdt = Number((amountInr / rate).toFixed(4));
-  m.balance = Number((Number(m.balance) - amountInr).toFixed(2));
-
-  const withdrawalId = `WD_USDT_${Date.now()}_${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
-  const record = {
-    withdrawal_id: withdrawalId,
-    merchant_id: m.merchant_id,
-    merchant_name: m.name,
-    amount_inr: Number(amountInr.toFixed(2)),
-    usdt_rate: rate,
-    amount_usdt: amountUsdt,
-    network,
-    usdt_address: usdtAddress,
-    status: "PENDING",
-    tx_hash: "",
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString()
-  };
-
-  state.withdrawals.set(withdrawalId, record);
-  await saveStore();
-
-  return res.json({
-    ok: true,
-    withdrawal: record,
-    balance: m.balance
-  });
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50)));
+  const logs = state.webhookLogs
+    .filter((l) => l.merchant_id === m.merchant_id || l.payload?.merchant_id === m.merchant_id)
+    .slice(-limit)
+    .reverse();
+  return res.json({ ok: true, logs });
 });
 
 app.get("/api/admin/overview", requireAdmin, (_req, res) => {
@@ -1022,20 +1049,12 @@ app.get("/api/admin/overview", requireAdmin, (_req, res) => {
     (a, b) => new Date(b.updated_at || b.created_at) - new Date(a.updated_at || a.created_at)
   );
 
-  const totalBalance = Number(
-    merchantsList.reduce((sum, m) => sum + Number(m.balance || 0), 0).toFixed(2)
-  );
+  const totalBalance = Number(merchantsList.reduce((sum, m) => sum + Number(m.balance || 0), 0).toFixed(2));
   const paidVolume = Number(
-    ordersList
-      .filter((o) => o.status === "PAID")
-      .reduce((sum, o) => sum + Number(o.amount || 0), 0)
-      .toFixed(2)
+    ordersList.filter((o) => o.status === "PAID").reduce((sum, o) => sum + Number(o.amount || 0), 0).toFixed(2)
   );
   const pendingUsdt = Number(
-    withdrawalsList
-      .filter((w) => w.status === "PENDING")
-      .reduce((sum, w) => sum + Number(w.amount_usdt || 0), 0)
-      .toFixed(4)
+    withdrawalsList.filter((w) => w.status === "PENDING").reduce((sum, w) => sum + Number(w.amount_usdt || 0), 0).toFixed(4)
   );
 
   res.json({
@@ -1080,8 +1099,7 @@ app.post("/api/admin/merchants", requireAdmin, async (req, res) => {
   try {
     const name = String(req.body?.name || "").trim();
     const loginId = String(req.body?.login_id || "").trim().toLowerCase();
-    const password =
-      String(req.body?.password || "").trim() || crypto.randomBytes(6).toString("hex");
+    const password = String(req.body?.password || "").trim() || crypto.randomBytes(6).toString("hex");
     const paymentMode = String(req.body?.payment_mode || "ROTATE_ALL").trim();
     const feePercent = Number(req.body?.fee_percent || 0);
     const webhookSecret =
@@ -1091,16 +1109,10 @@ app.post("/api/admin/merchants", requireAdmin, async (req, res) => {
     const callbackUrl = String(req.body?.callback_url || "").trim();
     const rawBalance = req.body?.balance;
     const parsedBalance =
-      rawBalance === "" || rawBalance === undefined || rawBalance === null
-        ? 0
-        : Number(rawBalance);
+      rawBalance === "" || rawBalance === undefined || rawBalance === null ? 0 : Number(rawBalance);
 
-    if (!name) {
-      return res.status(400).json({ ok: false, error: "Merchant name is required" });
-    }
-    if (!Number.isFinite(parsedBalance)) {
-      return res.status(400).json({ ok: false, error: "Initial balance must be a valid number" });
-    }
+    if (!name) return res.status(400).json({ ok: false, error: "Merchant name is required" });
+    if (!Number.isFinite(parsedBalance)) return res.status(400).json({ ok: false, error: "Initial balance must be a valid number" });
     if (!Number.isFinite(feePercent) || feePercent < 0 || feePercent >= 100) {
       return res.status(400).json({ ok: false, error: "Fee percent must be between 0 and 99" });
     }
@@ -1111,9 +1123,7 @@ app.post("/api/admin/merchants", requireAdmin, async (req, res) => {
     const duplicateLogin = Array.from(state.merchants.values()).some(
       (m) => String(m.login_id || "").toLowerCase() === finalLoginId
     );
-    if (duplicateLogin) {
-      return res.status(400).json({ ok: false, error: "Login ID already exists" });
-    }
+    if (duplicateLogin) return res.status(400).json({ ok: false, error: "Login ID already exists" });
 
     const merchant = {
       merchant_id: merchantId,
@@ -1132,11 +1142,7 @@ app.post("/api/admin/merchants", requireAdmin, async (req, res) => {
 
     state.merchants.set(merchantId, merchant);
     await saveStore();
-    return res.status(200).json({
-      ok: true,
-      merchant: sanitizeMerchantForAdmin(merchant),
-      generated_password: password
-    });
+    return res.status(200).json({ ok: true, merchant: sanitizeMerchantForAdmin(merchant), generated_password: password });
   } catch (err) {
     console.error("Create merchant error:", err);
     return res.status(500).json({ ok: false, error: err.message || "Failed to create merchant" });
@@ -1148,9 +1154,7 @@ app.post("/api/admin/withdrawals/:withdrawalId/mark-paid", requireAdmin, async (
   const txHash = String(req.body?.tx_hash || "").trim();
   const w = state.withdrawals.get(id);
   if (!w) return res.status(404).json({ ok: false, error: "Withdrawal not found" });
-  if (w.status !== "PENDING") {
-    return res.status(400).json({ ok: false, error: `Withdrawal is already ${w.status}` });
-  }
+  if (w.status !== "PENDING") return res.status(400).json({ ok: false, error: `Withdrawal is already ${w.status}` });
   w.status = "PAID";
   w.tx_hash = txHash;
   w.updated_at = new Date().toISOString();
@@ -1164,14 +1168,10 @@ app.post("/api/admin/withdrawals/:withdrawalId/reject", requireAdmin, async (req
   const reason = String(req.body?.reason || "Rejected by admin").trim();
   const w = state.withdrawals.get(id);
   if (!w) return res.status(404).json({ ok: false, error: "Withdrawal not found" });
-  if (w.status !== "PENDING") {
-    return res.status(400).json({ ok: false, error: `Withdrawal is already ${w.status}` });
-  }
+  if (w.status !== "PENDING") return res.status(400).json({ ok: false, error: `Withdrawal is already ${w.status}` });
 
   const m = state.merchants.get(w.merchant_id);
-  if (m) {
-    m.balance = Number((Number(m.balance || 0) + Number(w.amount_inr || 0)).toFixed(2));
-  }
+  if (m) m.balance = Number((Number(m.balance || 0) + Number(w.amount_inr || 0)).toFixed(2));
   w.status = "REJECTED";
   w.reject_reason = reason;
   w.updated_at = new Date().toISOString();
@@ -1184,10 +1184,7 @@ app.post("/api/admin/orders/:orderId/settle", requireAdmin, async (req, res) => 
   const orderId = String(req.params.orderId || "").trim();
   const utr = String(req.body?.utr || "").trim();
   const order = state.orders.get(orderId);
-
-  if (!order) {
-    return res.status(404).json({ ok: false, error: "Order not found" });
-  }
+  if (!order) return res.status(404).json({ ok: false, error: "Order not found" });
 
   order.status = "PAID";
   if (utr) order.utr = utr;
@@ -1218,9 +1215,7 @@ app.post("/api/admin/orders/:orderId/settle", requireAdmin, async (req, res) => 
 app.post("/api/admin/orders/:orderId/replay", requireAdmin, async (req, res) => {
   const orderId = String(req.params.orderId || "").trim();
   const order = state.orders.get(orderId);
-  if (!order) {
-    return res.status(404).json({ ok: false, error: "Order not found" });
-  }
+  if (!order) return res.status(404).json({ ok: false, error: "Order not found" });
 
   const merchant =
     state.merchants.get(order.merchant_id) ||
@@ -1247,11 +1242,7 @@ app.get("/api/order-status/:orderId", (req, res) => {
     state.merchants.get(defaultMerchant.merchant_id) ||
     defaultMerchant;
 
-  res.json({
-    ok: true,
-    order: record,
-    balance: merchant ? merchant.balance : 0
-  });
+  res.json({ ok: true, order: record, balance: merchant ? merchant.balance : 0 });
 });
 
 app.get("/merchant", (_req, res) => {
@@ -1260,35 +1251,40 @@ app.get("/merchant", (_req, res) => {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NovoPay Merchant Portal — USDT Payouts</title>
+  <title>NovoPay Merchant Portal — Read-Only Ledger</title>
   <style>
     * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0b1120; color: #e2e8f0; }
-    header { background: #111827; border-bottom: 1px solid #1f2937; padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0b0f17; color: #e2e8f0; }
+    header { background: #121826; border-bottom: 1px solid #1e293b; padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
     h1 { margin: 0; font-size: 17px; color: #fff; }
-    .wrap { max-width: 1040px; margin: 0 auto; padding: 20px; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
-    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-bottom: 16px; }
-    .label { font-size: 11px; color: #94a3b8; text-transform: uppercase; }
-    .val { font-size: 22px; font-weight: 700; color: #4ade80; margin-top: 4px; }
-    input, select { width: 100%; padding: 9px 11px; margin-top: 4px; margin-bottom: 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 13px; }
-    button { padding: 9px 14px; border: 0; border-radius: 8px; background: #16a34a; color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }
-    button.ghost { background: #334155; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 20px; }
+    .card { background: #121826; border: 1px solid #1e293b; border-radius: 14px; padding: 16px; margin-bottom: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .label { font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.04em; }
+    .val { font-size: 22px; font-weight: 700; color: #34d399; margin-top: 6px; font-variant-numeric: tabular-nums; }
+    input { width: 100%; padding: 9px 11px; margin-top: 4px; margin-bottom: 10px; border-radius: 8px; border: 1px solid #334155; background: #0b0f17; color: #fff; font-size: 13px; }
+    button { padding: 7px 12px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; font-weight: 600; font-size: 12px; cursor: pointer; }
+    button.ghost { background: #1e293b; border: 1px solid #334155; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #334155; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #1e293b; }
     th { color: #94a3b8; }
-    .mono { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+    .mono { font-family: ui-monospace, monospace; font-size: 12px; }
+    .trunc { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
     .badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-    .paid { background: rgba(22,163,74,.2); color: #4ade80; }
-    .pending { background: rgba(234,179,8,.2); color: #facc15; }
-    .rejected { background: rgba(239,68,68,.2); color: #f87171; }
+    .paid { background: rgba(16,185,129,.18); color: #34d399; }
+    .pending { background: rgba(245,158,11,.18); color: #fbbf24; }
+    .rejected, .failed { background: rgba(244,63,94,.18); color: #fb7185; }
+    .row-flex { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .table-wrap { overflow-x: auto; }
   </style>
 </head>
 <body>
   <header>
-    <h1>NovoPay Merchant Portal</h1>
-    <div id="authBar" style="display:flex; gap:8px; align-items:center;"></div>
+    <div class="row-flex">
+      <h1>NovoPay Merchant Portal</h1>
+      <span class="badge pending">READ-ONLY API LEDGER</span>
+    </div>
+    <div id="authBar" class="row-flex"></div>
   </header>
 
   <div class="wrap">
@@ -1298,65 +1294,59 @@ app.get("/merchant", (_req, res) => {
       <input id="loginId" type="text" placeholder="Enter your Merchant Login ID" />
       <label class="label">Password</label>
       <input id="loginPass" type="password" placeholder="Enter your password" />
-      <button id="loginBtn" type="button" style="width:100%;">Sign In</button>
-      <div id="loginMsg" class="mono" style="margin-top:8px; color:#f87171;"></div>
+      <button id="loginBtn" type="button" style="width:100%; padding:10px;">Sign In</button>
+      <div id="loginMsg" class="mono" style="margin-top:8px; color:#fb7185;"></div>
     </div>
 
     <div id="dashBox" style="display:none;">
       <div class="grid-3">
         <div class="card"><div class="label">Available INR Balance</div><div class="val" id="mBal">₹0.00</div></div>
         <div class="card"><div class="label">Settlement Rate</div><div class="val" id="mRate" style="color:#38bdf8;">₹94.00 / USDT</div></div>
-        <div class="card"><div class="label">Estimated USDT Value</div><div class="val" id="mUsdtEst" style="color:#facc15;">0.0000 USDT</div></div>
+        <div class="card"><div class="label">Estimated USDT Value</div><div class="val" id="mUsdtEst" style="color:#fbbf24;">0.0000 USDT</div></div>
       </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <h2 style="margin:0 0 10px;">Platform Integration Keys</h2>
-          <div class="label">Merchant ID</div>
-          <div class="mono" id="mId" style="margin-bottom:8px;"></div>
-          <div class="label">API Key</div>
-          <div class="mono" id="mApiKey" style="margin-bottom:8px;"></div>
-          <div class="label">Payment Option Mode</div>
-          <div class="mono" id="mMode" style="margin-bottom:8px;"></div>
-          <div class="label">Platform Fee</div>
-          <div class="mono" id="mFee"></div>
-        </div>
-
-        <div class="card">
-          <h2 style="margin:0 0 10px;">Withdraw Settlement in USDT</h2>
-          <label class="label">Amount (INR)</label>
-          <input id="wdInr" type="number" min="1" step="0.01" placeholder="e.g. 500" />
-          <label class="label">Network</label>
-          <select id="wdNet">
-            <option value="TRC20">TRC20 (Tron)</option>
-            <option value="BEP20">BEP20 (BNB Smart Chain)</option>
-            <option value="POLYGON">POLYGON</option>
-            <option value="ERC20">ERC20 (Ethereum)</option>
-          </select>
-          <label class="label">USDT Wallet Address</label>
-          <input id="wdAddr" type="text" placeholder="Paste USDT receiving address" />
-          <div id="wdCalc" class="mono" style="margin-bottom:10px; color:#94a3b8;">You will receive: ~0.0000 USDT</div>
-          <button id="wdSubmitBtn" type="button">Request USDT Withdrawal</button>
-          <div id="wdMsg" class="mono" style="margin-top:8px;"></div>
+      <div class="card">
+        <h2 style="margin:0 0 12px; font-size:15px;">Integration Keys (Orders Created via API Only)</h2>
+        <div class="row-flex" style="gap:24px;">
+          <div>
+            <div class="label">Merchant ID</div>
+            <div class="row-flex" style="margin-top:4px;">
+              <span class="mono" id="mId"></span>
+              <button class="ghost" type="button" onclick="copyText('mId')">Copy</button>
+            </div>
+          </div>
+          <div>
+            <div class="label">API Key</div>
+            <div class="row-flex" style="margin-top:4px;">
+              <span class="mono trunc" id="mApiKey"></span>
+              <button class="ghost" type="button" id="toggleKeyBtn">Reveal</button>
+              <button class="ghost" type="button" onclick="copyFullKey()">Copy</button>
+            </div>
+          </div>
+          <div><div class="label">Option Mode</div><div class="mono" id="mMode" style="margin-top:6px;"></div></div>
+          <div><div class="label">Fee</div><div class="mono" id="mFee" style="margin-top:6px;"></div></div>
         </div>
       </div>
 
       <div class="card">
-        <h2 style="margin:0 0 10px;">USDT Withdrawal Requests</h2>
-        <div style="overflow-x:auto;">
+        <div class="row-flex" style="justify-content:space-between; margin-bottom:10px;">
+          <h2 style="margin:0; font-size:15px;">Orders &amp; UTR Ledger</h2>
+          <input id="ordSearch" type="text" placeholder="Search Order ID or UTR..." style="max-width:260px; margin:0;" />
+        </div>
+        <div class="table-wrap">
           <table>
-            <thead><tr><th>ID</th><th>INR</th><th>USDT</th><th>Network &amp; Address</th><th>Status</th></tr></thead>
-            <tbody id="wdBody"></tbody>
+            <thead><tr><th>Order ID</th><th>Amount</th><th>UTR</th><th>Status</th></tr></thead>
+            <tbody id="ordBody"></tbody>
           </table>
         </div>
       </div>
 
       <div class="card">
-        <h2 style="margin:0 0 10px;">Recent Orders</h2>
-        <div style="overflow-x:auto;">
+        <h2 style="margin:0 0 10px; font-size:15px;">Webhook Delivery Logs</h2>
+        <div class="table-wrap">
           <table>
-            <thead><tr><th>Order ID</th><th>Amount</th><th>UTR</th><th>Status</th></tr></thead>
-            <tbody id="ordBody"></tbody>
+            <thead><tr><th>Time</th><th>Order ID</th><th>HTTP</th><th>Result</th></tr></thead>
+            <tbody id="whBody"></tbody>
           </table>
         </div>
       </div>
@@ -1365,15 +1355,34 @@ app.get("/merchant", (_req, res) => {
 
   <script>
     const TOKEN_KEY = "novopay_merchant_token";
-    let currentRate = 94;
+    let realApiKey = "";
+    let keyRevealed = false;
+    let allOrders = [];
 
     function getToken() { return localStorage.getItem(TOKEN_KEY) || ""; }
     function setToken(t) { if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY); }
+    function maskKey(k) { return k ? k.slice(0, 11) + "••••••••" + k.slice(-4) : ""; }
+    function renderKey() {
+      document.getElementById("mApiKey").textContent = keyRevealed ? realApiKey : maskKey(realApiKey);
+      document.getElementById("toggleKeyBtn").textContent = keyRevealed ? "Hide" : "Reveal";
+    }
+    function copyText(id) { navigator.clipboard?.writeText(document.getElementById(id).textContent || ""); }
+    function copyFullKey() { navigator.clipboard?.writeText(realApiKey || ""); }
 
-    function updateEstimate() {
-      const inr = Number(document.getElementById("wdInr").value || 0);
-      const usdt = currentRate > 0 ? (inr / currentRate).toFixed(4) : "0.0000";
-      document.getElementById("wdCalc").textContent = "You will receive: ~" + usdt + " USDT (at ₹" + currentRate.toFixed(2) + "/USDT)";
+    function renderOrders() {
+      const q = (document.getElementById("ordSearch").value || "").trim().toLowerCase();
+      const filtered = allOrders.filter(o =>
+        !q ||
+        String(o.order_id || "").toLowerCase().includes(q) ||
+        String(o.utr || o.submitted_utr || "").toLowerCase().includes(q)
+      );
+      document.getElementById("ordBody").innerHTML = filtered.length
+        ? filtered.map(o =>
+            '<tr><td class="mono">' + o.order_id + '</td><td>₹' + Number(o.amount || 0).toFixed(2) +
+            '</td><td class="mono">' + (o.utr || o.submitted_utr || "-") +
+            '</td><td><span class="badge ' + String(o.status || '').toLowerCase() + '">' + o.status + '</span></td></tr>'
+          ).join("")
+        : '<tr><td colspan="4">No orders matching filter.</td></tr>';
     }
 
     async function loadDashboard() {
@@ -1385,16 +1394,18 @@ app.get("/merchant", (_req, res) => {
         return;
       }
 
-      const res = await fetch("/api/merchant/dashboard", {
-        headers: { "x-merchant-token": token }
-      });
-      if (!res.ok) {
-        setToken("");
-        return loadDashboard();
-      }
-      const data = await res.json();
+      const [dashRes, whRes] = await Promise.all([
+        fetch("/api/merchant/dashboard", { headers: { "x-merchant-token": token } }),
+        fetch("/api/merchant/webhooks?limit=30", { headers: { "x-merchant-token": token } })
+      ]);
+      if (!dashRes.ok) { setToken(""); return loadDashboard(); }
+
+      const data = await dashRes.json();
+      const whData = whRes.ok ? await whRes.json() : { logs: [] };
       const m = data.merchant;
-      currentRate = Number(data.usdt_rate || 94);
+      const rate = Number(data.usdt_rate || 94);
+      realApiKey = m.api_key || "";
+      allOrders = data.orders || [];
 
       document.getElementById("loginBox").style.display = "none";
       document.getElementById("dashBox").style.display = "block";
@@ -1404,30 +1415,26 @@ app.get("/merchant", (_req, res) => {
 
       const bal = Number(m.balance || 0);
       document.getElementById("mBal").textContent = "₹" + bal.toFixed(2);
-      document.getElementById("mRate").textContent = "₹" + currentRate.toFixed(2) + " / USDT";
-      document.getElementById("mUsdtEst").textContent = (bal / currentRate).toFixed(4) + " USDT";
+      document.getElementById("mRate").textContent = "₹" + rate.toFixed(2) + " / USDT";
+      document.getElementById("mUsdtEst").textContent = (bal / rate).toFixed(4) + " USDT";
       document.getElementById("mId").textContent = m.merchant_id;
-      document.getElementById("mApiKey").textContent = m.api_key;
       document.getElementById("mMode").textContent = m.payment_mode || "ROTATE_ALL";
       document.getElementById("mFee").textContent = Number(m.fee_percent || 0) + "%";
-      updateEstimate();
+      renderKey();
+      renderOrders();
 
-      document.getElementById("wdBody").innerHTML = (data.withdrawals || []).length
-        ? data.withdrawals.map(w =>
-            '<tr><td class="mono">' + w.withdrawal_id + '</td><td>₹' + Number(w.amount_inr).toFixed(2) +
-            '</td><td>' + Number(w.amount_usdt).toFixed(4) + ' USDT</td><td class="mono">' + w.network + ' · ' + w.usdt_address +
-            (w.tx_hash ? '<br/>Tx: ' + w.tx_hash : '') + '</td><td><span class="badge ' + String(w.status || '').toLowerCase() + '">' + w.status + '</span></td></tr>'
+      document.getElementById("whBody").innerHTML = (whData.logs || []).length
+        ? whData.logs.map(l =>
+            '<tr><td class="mono">' + new Date(l.timestamp).toLocaleTimeString() + '</td>' +
+            '<td class="mono">' + (l.order_id || "-") + '</td>' +
+            '<td><span class="badge ' + (l.ok ? 'paid' : 'failed') + '">' + l.status + '</span></td>' +
+            '<td class="mono">' + (l.error || (l.newly_credited ? 'Credited' : 'Recorded')) + '</td></tr>'
           ).join("")
-        : '<tr><td colspan="5">No withdrawals yet.</td></tr>';
-
-      document.getElementById("ordBody").innerHTML = (data.orders || []).length
-        ? data.orders.map(o =>
-            '<tr><td class="mono">' + o.order_id + '</td><td>₹' + Number(o.amount || 0).toFixed(2) +
-            '</td><td class="mono">' + (o.utr || "-") + '</td><td><span class="badge ' + String(o.status || '').toLowerCase() + '">' + o.status + '</span></td></tr>'
-          ).join("")
-        : '<tr><td colspan="4">No orders yet.</td></tr>';
+        : '<tr><td colspan="4">No webhook logs yet.</td></tr>';
     }
 
+    document.getElementById("toggleKeyBtn").addEventListener("click", () => { keyRevealed = !keyRevealed; renderKey(); });
+    document.getElementById("ordSearch").addEventListener("input", renderOrders);
     document.getElementById("loginBtn").addEventListener("click", async () => {
       const login_id = document.getElementById("loginId").value.trim();
       const password = document.getElementById("loginPass").value;
@@ -1446,34 +1453,6 @@ app.get("/merchant", (_req, res) => {
       await loadDashboard();
     });
 
-    document.getElementById("wdInr").addEventListener("input", updateEstimate);
-
-    document.getElementById("wdSubmitBtn").addEventListener("click", async () => {
-      const amount_inr = Number(document.getElementById("wdInr").value);
-      const network = document.getElementById("wdNet").value;
-      const usdt_address = document.getElementById("wdAddr").value.trim();
-      const res = await fetch("/api/merchant/withdrawals", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-merchant-token": getToken()
-        },
-        body: JSON.stringify({ amount_inr, network, usdt_address })
-      });
-      const data = await res.json();
-      const el = document.getElementById("wdMsg");
-      if (!res.ok || !data.ok) {
-        el.style.color = "#f87171";
-        el.textContent = data.error || "Could not submit withdrawal";
-        return;
-      }
-      el.style.color = "#4ade80";
-      el.textContent = "Requested " + data.withdrawal.amount_usdt + " USDT (" + data.withdrawal.withdrawal_id + ") — PENDING approval.";
-      document.getElementById("wdInr").value = "";
-      document.getElementById("wdAddr").value = "";
-      await loadDashboard();
-    });
-
     loadDashboard();
   </script>
 </body>
@@ -1489,32 +1468,33 @@ app.get("/admin", (_req, res) => {
   <title>NovoPay Admin — 5 UPI/QR Options, Payouts &amp; Merchants</title>
   <style>
     * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
-    header { background: #111827; border-bottom: 1px solid #1f2937; padding: 16px 20px; display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; }
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0b0f17; color: #e2e8f0; }
+    header { background: #121826; border-bottom: 1px solid #1e293b; padding: 14px 20px; display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; }
     h1 { margin: 0; font-size: 18px; color: #fff; }
     .container { max-width: 1240px; margin: 0 auto; padding: 20px; }
-    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; margin-bottom: 18px; }
-    .label { font-size: 12px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.04em; }
-    .val { font-size: 22px; font-weight: 700; color: #f8fafc; margin-top: 6px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card { background: #121826; border: 1px solid #1e293b; border-radius: 14px; padding: 16px; margin-bottom: 18px; }
+    .label { font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.04em; }
+    .val { font-size: 22px; font-weight: 700; color: #f8fafc; margin-top: 6px; font-variant-numeric: tabular-nums; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; margin-bottom: 18px; }
     .slot-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-    .slot-card { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 12px; }
+    .slot-card { background: #0b0f17; border: 1px solid #1e293b; border-radius: 12px; padding: 12px; }
     h2 { margin: 0 0 12px; font-size: 15px; color: #fff; }
-    input, select { width: 100%; padding: 8px 10px; margin-top: 4px; margin-bottom: 8px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 13px; }
-    button { padding: 8px 12px; border: 0; border-radius: 8px; background: #16a34a; color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }
-    button.secondary { background: #2563eb; }
-    button.ghost { background: #334155; }
+    input, select { width: 100%; padding: 8px 10px; margin-top: 4px; margin-bottom: 8px; border-radius: 8px; border: 1px solid #334155; background: #0b0f17; color: #f8fafc; font-size: 13px; }
+    button { padding: 8px 12px; border: 0; border-radius: 8px; background: #10b981; color: #052e16; font-weight: 700; font-size: 13px; cursor: pointer; }
+    button.secondary { background: #2563eb; color: #fff; }
+    button.ghost { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #334155; vertical-align: top; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #1e293b; vertical-align: top; }
     th { color: #94a3b8; font-weight: 600; }
     .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-    .paid, .success { background: rgba(22, 163, 74, 0.2); color: #4ade80; }
-    .pending, .processing { background: rgba(234, 179, 8, 0.2); color: #facc15; }
-    .failed, .reversed, .rejected { background: rgba(239, 68, 68, 0.2); color: #f87171; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .paid, .success { background: rgba(16, 185, 129, 0.18); color: #34d399; }
+    .pending, .processing { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .failed, .reversed, .rejected { background: rgba(244, 63, 94, 0.18); color: #fb7185; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .trunc { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
     .table-wrap { overflow-x: auto; }
-    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; color: #cbd5e1; max-height: 240px; overflow: auto; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; color: #cbd5e1; max-height: 260px; overflow: auto; }
   </style>
 </head>
 <body>
@@ -1530,7 +1510,7 @@ app.get("/admin", (_req, res) => {
   <div class="container">
     <div class="grid-4">
       <div class="card"><div class="label">Total Merchant Balance</div><div class="val" id="statBalance">₹0.00</div></div>
-      <div class="card"><div class="label">Pending USDT Payouts</div><div class="val" id="statPendingUsdt" style="color:#facc15;">0.0000</div></div>
+      <div class="card"><div class="label">Pending USDT Payouts</div><div class="val" id="statPendingUsdt" style="color:#fbbf24;">0.0000</div></div>
       <div class="card"><div class="label">Paid Order Volume</div><div class="val" id="statVolume">₹0.00</div></div>
       <div class="card"><div class="label">Active Merchants</div><div class="val" id="statMerchants">0</div></div>
     </div>
@@ -1543,7 +1523,6 @@ app.get("/admin", (_req, res) => {
           <button id="checkGwBalBtn" type="button" class="ghost">Check Gateway Balance</button>
         </div>
       </div>
-
       <div class="grid-2" style="margin-bottom:0;">
         <div>
           <input id="poName" type="text" placeholder="Beneficiary Name" />
@@ -1554,12 +1533,9 @@ app.get("/admin", (_req, res) => {
           <button id="sendPayoutBtn" type="button">Send Bank Payout</button>
           <div id="poMsg" class="mono" style="margin-top:8px;"></div>
         </div>
-
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr><th>Payout</th><th>Account / IFSC</th><th>Amount</th><th>Status / UTR</th><th>Action</th></tr>
-            </thead>
+            <thead><tr><th>Payout</th><th>Account / IFSC</th><th>Amount</th><th>Status / UTR</th><th>Action</th></tr></thead>
             <tbody id="payoutsBody"></tbody>
           </table>
         </div>
@@ -1571,15 +1547,15 @@ app.get("/admin", (_req, res) => {
       <div id="slotsGrid" class="slot-grid"></div>
       <div style="margin-top:12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
         <button id="saveSlotsBtn" type="button" class="secondary">Save All 5 UPI / QR Options</button>
-        <span id="slotsMsg" class="mono" style="color:#4ade80;"></span>
+        <span id="slotsMsg" class="mono" style="color:#34d399;"></span>
       </div>
     </div>
 
     <div class="grid-2">
       <div class="card">
         <h2>Create Merchant &amp; Choose UPI Option Mode</h2>
-        <input id="mName" type="text" placeholder="Merchant / Game Name (e.g. Alpha Game)" />
-        <input id="mLoginId" type="text" placeholder="Merchant Login ID (e.g. alpha_admin)" />
+        <input id="mName" type="text" placeholder="Merchant / Game Name (e.g. Happy)" />
+        <input id="mLoginId" type="text" placeholder="Merchant Login ID" />
         <input id="mPassword" type="text" placeholder="Merchant Password (leave blank to auto-generate)" />
         <label class="label">Payment Option Assignment</label>
         <select id="mPaymentMode">
@@ -1594,7 +1570,7 @@ app.get("/admin", (_req, res) => {
         <input id="mCallback" type="text" placeholder="Optional Merchant Callback URL (https://...)" />
         <input id="mBalance" type="number" step="0.01" placeholder="Initial Balance (e.g. 0)" />
         <button id="addMerchantBtn" type="button">+ Add Merchant</button>
-        <div id="mMsg" class="mono" style="margin-top:8px; color:#4ade80;"></div>
+        <div id="mMsg" class="mono" style="margin-top:8px; color:#34d399;"></div>
       </div>
 
       <div class="card">
@@ -1602,13 +1578,11 @@ app.get("/admin", (_req, res) => {
         <div style="display:flex; gap:8px; align-items:center; margin-bottom:14px;">
           <input id="rateInput" type="number" step="0.01" placeholder="INR per 1 USDT" style="margin:0; max-width:180px;" />
           <button id="saveRateBtn" type="button" class="secondary">Update Rate</button>
-          <span id="rateMsg" class="mono" style="color:#4ade80;"></span>
+          <span id="rateMsg" class="mono" style="color:#34d399;"></span>
         </div>
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr><th>Merchant</th><th>Option Mode</th><th>Balance / API Key</th></tr>
-            </thead>
+            <thead><tr><th>Merchant</th><th>Option Mode</th><th>Balance / API Key</th></tr></thead>
             <tbody id="merchantsBody"></tbody>
           </table>
         </div>
@@ -1619,16 +1593,21 @@ app.get("/admin", (_req, res) => {
       <h2>Orders &amp; Settlements</h2>
       <div class="table-wrap">
         <table>
-          <thead>
-            <tr><th>Order</th><th>Merchant</th><th>Amount</th><th>UTR</th><th>Status</th><th>Actions</th></tr>
-          </thead>
+          <thead><tr><th>Order</th><th>Merchant</th><th>Amount</th><th>UTR</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="ordersBody"></tbody>
         </table>
       </div>
     </div>
 
     <div class="card">
-      <h2>Recent Webhook &amp; Admin Activity</h2>
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <h2 style="margin:0;">Recent Webhook &amp; Admin Activity</h2>
+        <select id="logFilter" style="width:170px; margin:0;">
+          <option value="ALL">All Logs</option>
+          <option value="401">401 Sig Failures</option>
+          <option value="200">200 OK</option>
+        </select>
+      </div>
       <pre id="logsBox">Loading...</pre>
     </div>
   </div>
@@ -1636,11 +1615,18 @@ app.get("/admin", (_req, res) => {
   <script>
     const adminKeyEl = document.getElementById("adminKeyInput");
     let currentSlots = [];
+    let allLogs = [];
 
     function headers(extra = {}) {
       const h = { "Content-Type": "application/json", ...extra };
       if (adminKeyEl.value.trim()) h["x-admin-key"] = adminKeyEl.value.trim();
       return h;
+    }
+
+    function renderLogs() {
+      const f = document.getElementById("logFilter").value;
+      const list = allLogs.filter(l => f === "ALL" ? true : String(l.status) === f);
+      document.getElementById("logsBox").textContent = JSON.stringify(list, null, 2);
     }
 
     function renderSlots() {
@@ -1655,14 +1641,14 @@ app.get("/admin", (_req, res) => {
           '</div>' +
           '<label class="label">Option Type</label>' +
           '<select data-idx="' + idx + '" class="slot-type">' +
-            '<option value="DYNAMIC_QR" ' + (s.type === "DYNAMIC_QR" ? "selected" : "") + '>DYNAMIC_QR (Amount QR)</option>' +
-            '<option value="INTENT_QR" ' + (s.type === "INTENT_QR" ? "selected" : "") + '>INTENT_QR (Intent + QR)</option>' +
-            '<option value="STATIC_QR" ' + (s.type === "STATIC_QR" ? "selected" : "") + '>STATIC_QR (Custom Image)</option>' +
+            '<option value="DYNAMIC_QR" ' + (s.type === "DYNAMIC_QR" ? "selected" : "") + '>DYNAMIC_QR</option>' +
+            '<option value="INTENT_QR" ' + (s.type === "INTENT_QR" ? "selected" : "") + '>INTENT_QR</option>' +
+            '<option value="STATIC_QR" ' + (s.type === "STATIC_QR" ? "selected" : "") + '>STATIC_QR</option>' +
           '</select>' +
           '<label class="label">UPI ID</label>' +
-          '<input type="text" data-idx="' + idx + '" class="slot-upi" value="' + (s.upi_id || "").replace(/"/g, "&quot;") + '" placeholder="e.g. pay1@okaxis" />' +
-          '<label class="label">QR Image URL (Optional)</label>' +
-          '<input type="text" data-idx="' + idx + '" class="slot-qr" value="' + (s.qr_url || "").replace(/"/g, "&quot;") + '" placeholder="https://... or data:image/..." />' +
+          '<input type="text" data-idx="' + idx + '" class="slot-upi" value="' + (s.upi_id || "").replace(/"/g, "&quot;") + '" />' +
+          '<label class="label">QR Image URL</label>' +
+          '<input type="text" data-idx="' + idx + '" class="slot-qr" value="' + (s.qr_url || "").replace(/"/g, "&quot;") + '" />' +
         '</div>'
       ).join("");
     }
@@ -1673,13 +1659,7 @@ app.get("/admin", (_req, res) => {
         const type = document.querySelector('.slot-type[data-idx="' + idx + '"]')?.value || "DYNAMIC_QR";
         const upi_id = (document.querySelector('.slot-upi[data-idx="' + idx + '"]')?.value || "").trim();
         const qr_url = (document.querySelector('.slot-qr[data-idx="' + idx + '"]')?.value || "").trim();
-        return {
-          ...s,
-          active: active && Boolean(upi_id || qr_url),
-          type,
-          upi_id,
-          qr_url
-        };
+        return { ...s, active: active && Boolean(upi_id || qr_url), type, upi_id, qr_url };
       });
     }
 
@@ -1708,8 +1688,10 @@ app.get("/admin", (_req, res) => {
       if (!res.ok || !data.ok) return;
 
       currentSlots = data.payment_slots || [];
+      allLogs = data.logs || [];
       renderSlots();
       renderPayouts(data.bank_payouts || []);
+      renderLogs();
 
       document.getElementById("rateInput").value = data.usdt_rate || 94;
       document.getElementById("statBalance").textContent = "₹" + Number(data.stats.totalMerchantBalance || 0).toFixed(2);
@@ -1720,7 +1702,7 @@ app.get("/admin", (_req, res) => {
       document.getElementById("merchantsBody").innerHTML = (data.merchants || []).map(m =>
         '<tr><td><strong>' + m.name + '</strong><br/><span class="mono" style="color:#94a3b8;">' + m.merchant_id + '</span></td>' +
         '<td class="mono">' + (m.payment_mode || "ROTATE_ALL") + '</td>' +
-        '<td><strong>₹' + Number(m.balance || 0).toFixed(2) + '</strong><br/><span class="mono" style="color:#94a3b8;">' + m.api_key + '</span></td></tr>'
+        '<td><strong>₹' + Number(m.balance || 0).toFixed(2) + '</strong><br/><span class="mono trunc" style="color:#94a3b8;" title="' + m.api_key + '">' + m.api_key + '</span></td></tr>'
       ).join("");
 
       document.getElementById("ordersBody").innerHTML = (data.orders || []).map(o => {
@@ -1730,27 +1712,23 @@ app.get("/admin", (_req, res) => {
           '<td><span class="badge ' + (st === "PAID" ? "paid" : "pending") + '">' + st + '</span></td>' +
           '<td>' + (st !== "PAID" ? '<button type="button" onclick="settleOrder(\\'' + o.order_id + '\\')">Mark PAID</button>' : 'Settled') + '</td></tr>';
       }).join("");
-
-      document.getElementById("logsBox").textContent = JSON.stringify(data.logs || [], null, 2);
     }
 
+    document.getElementById("logFilter").addEventListener("change", renderLogs);
     document.getElementById("checkGwBalBtn").addEventListener("click", async () => {
       const box = document.getElementById("gwBalanceBox");
       box.textContent = "Gateway Balance: Checking...";
       const res = await fetch("/api/admin/payout-balance", { headers: headers() });
       const data = await res.json();
-      if (res.ok && data.ok && data.balance) {
-        box.textContent = "Available: ₹" + (data.balance.available_balance ?? "0.00") + " | Frozen: ₹" + (data.balance.frozen_amount ?? "0.00");
-      } else {
-        box.textContent = "Balance error: " + (data.error || "Check gateway config");
-      }
+      box.textContent = (res.ok && data.ok && data.balance)
+        ? "Available: ₹" + (data.balance.available_balance ?? "0.00") + " | Frozen: ₹" + (data.balance.frozen_amount ?? "0.00")
+        : "Balance error: " + (data.error || "Check gateway config");
     });
 
     document.getElementById("sendPayoutBtn").addEventListener("click", async () => {
       const msgEl = document.getElementById("poMsg");
       msgEl.style.color = "#94a3b8";
       msgEl.textContent = "Submitting payout...";
-
       const payload = {
         name: document.getElementById("poName").value.trim(),
         account_number: document.getElementById("poAccount").value.trim(),
@@ -1758,72 +1736,39 @@ app.get("/admin", (_req, res) => {
         amount: document.getElementById("poAmount").value,
         description: document.getElementById("poDesc").value.trim()
       };
-
-      const res = await fetch("/api/admin/payouts", {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify(payload)
-      });
+      const res = await fetch("/api/admin/payouts", { method: "POST", headers: headers(), body: JSON.stringify(payload) });
       const data = await res.json();
-      if (!res.ok || !data.ok) {
-        msgEl.style.color = "#f87171";
-        msgEl.textContent = data.error || "Payout failed";
-        return;
-      }
-
-      msgEl.style.color = "#4ade80";
+      if (!res.ok || !data.ok) { msgEl.style.color = "#fb7185"; msgEl.textContent = data.error || "Payout failed"; return; }
+      msgEl.style.color = "#34d399";
       msgEl.textContent = "Created " + data.payout.payout_id + " (" + data.payout.status + ")";
-      document.getElementById("poAccount").value = "";
-      document.getElementById("poIfsc").value = "";
-      document.getElementById("poAmount").value = "";
-      document.getElementById("poDesc").value = "";
       await loadOverview();
     });
 
     async function refreshPayout(payoutId) {
-      const res = await fetch("/api/admin/payouts/" + encodeURIComponent(payoutId) + "/refresh", {
-        headers: headers()
-      });
+      const res = await fetch("/api/admin/payouts/" + encodeURIComponent(payoutId) + "/refresh", { headers: headers() });
       if (res.ok) await loadOverview();
     }
 
     document.getElementById("saveSlotsBtn").addEventListener("click", async () => {
       const slots = collectSlotsFromDom();
-      const res = await fetch("/api/admin/payment-slots", {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify({ slots })
-      });
+      const res = await fetch("/api/admin/payment-slots", { method: "POST", headers: headers(), body: JSON.stringify({ slots }) });
       const data = await res.json();
       const el = document.getElementById("slotsMsg");
-      if (res.ok && data.ok) {
-        currentSlots = data.payment_slots;
-        renderSlots();
-        el.style.color = "#4ade80";
-        el.textContent = "Saved 5 UPI/QR options.";
-      } else {
-        el.style.color = "#f87171";
-        el.textContent = data.error || "Failed to save slots";
-      }
+      if (res.ok && data.ok) { currentSlots = data.payment_slots; renderSlots(); el.style.color = "#34d399"; el.textContent = "Saved 5 UPI/QR options."; }
+      else { el.style.color = "#fb7185"; el.textContent = data.error || "Failed to save slots"; }
     });
 
     async function settleOrder(orderId) {
       const utr = prompt("Enter UTR (optional):") || "";
       const res = await fetch("/api/admin/orders/" + encodeURIComponent(orderId) + "/settle", {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify({ utr })
+        method: "POST", headers: headers(), body: JSON.stringify({ utr })
       });
       if (res.ok) await loadOverview();
     }
 
     document.getElementById("saveRateBtn").addEventListener("click", async () => {
       const usdt_rate = Number(document.getElementById("rateInput").value);
-      const res = await fetch("/api/admin/settings/usdt-rate", {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify({ usdt_rate })
-      });
+      const res = await fetch("/api/admin/settings/usdt-rate", { method: "POST", headers: headers(), body: JSON.stringify({ usdt_rate }) });
       const data = await res.json();
       document.getElementById("rateMsg").textContent = res.ok ? "Saved: ₹" + data.usdt_rate : (data.error || "Error");
       if (res.ok) await loadOverview();
@@ -1839,20 +1784,12 @@ app.get("/admin", (_req, res) => {
         callback_url: document.getElementById("mCallback").value.trim(),
         balance: document.getElementById("mBalance").value
       };
-      const res = await fetch("/api/admin/merchants", {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify(body)
-      });
+      const res = await fetch("/api/admin/merchants", { method: "POST", headers: headers(), body: JSON.stringify(body) });
       const data = await res.json();
       const msgEl = document.getElementById("mMsg");
-      if (!res.ok || !data.ok) {
-        msgEl.style.color = "#f87171";
-        msgEl.textContent = data.error || "Failed to create merchant";
-        return;
-      }
-      msgEl.style.color = "#4ade80";
-      msgEl.textContent = "Created " + data.merchant.merchant_id + " | Mode: " + data.merchant.payment_mode + " | API Key: " + data.merchant.api_key;
+      if (!res.ok || !data.ok) { msgEl.style.color = "#fb7185"; msgEl.textContent = data.error || "Failed to create merchant"; return; }
+      msgEl.style.color = "#34d399";
+      msgEl.textContent = "Created " + data.merchant.merchant_id + " | API Key: " + data.merchant.api_key;
       await loadOverview();
     });
 
