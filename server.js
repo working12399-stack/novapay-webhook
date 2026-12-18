@@ -1,4 +1,4 @@
-import crypto from "crypto";
+Import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
@@ -11,10 +11,12 @@ app.use(express.urlencoded({ extended: true, limit: "5mb" }));
 
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
+  res.header("Access-Control-Allow-Methods", "GET,POST,PATCH,PUT,DELETE,OPTIONS");
   res.header(
     "Access-Control-Allow-Headers",
     "Content-Type, x-admin-key, x-api-key, x-merchant-token, x-webhook-signature"
   );
+  if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
 
@@ -1202,6 +1204,66 @@ app.post("/api/admin/orders/:orderId/settle", requireAdmin, async (req, res) => 
   const forwardResult = await forwardMerchantCallback(merchant, order);
   await recordWebhookLog({
     type: "admin_manual_settle",
+    status: 200,
+    ok: true,
+    order_id: orderId,
+    merchant_id: merchant.merchant_id,
+    forward: forwardResult
+  });
+
+  return res.json({ ok: true, order, merchant_balance: merchant.balance, forward: forwardResult });
+});
+
+app.post("/api/admin/orders/force-settle", requireAdmin, async (req, res) => {
+  const orderId = String(req.body?.order_id || "").trim();
+  const utr = String(req.body?.utr || "").trim();
+  if (!orderId) return res.status(400).json({ ok: false, error: "order_id required" });
+
+  let order = state.orders.get(orderId);
+  if (!order) {
+    try {
+      const resp = await fetch(`${GATEWAY_URL}/api/h2h/order/${encodeURIComponent(orderId)}`, {
+        cache: "no-store"
+      });
+      const data = await resp.json().catch(() => null);
+      const gw = data?.data;
+      if (gw?.order_id) {
+        order = {
+          order_id: gw.order_id,
+          merchant_id: gw.merchant_id || defaultMerchant.merchant_id,
+          merchant_name: state.merchants.get(gw.merchant_id)?.name || defaultMerchant.name,
+          merchant_order_id: gw.merchant_order_id || gw.order_id,
+          status: "PENDING",
+          amount: Number(gw.amount || 0),
+          utr: gw.utr || "",
+          submitted_utr: gw.submitted_utr || "",
+          credited: false,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          credited_at: null
+        };
+      }
+    } catch (_) {}
+  }
+
+  if (!order) return res.status(404).json({ ok: false, error: "Order not found on webhook or gateway" });
+
+  order.status = "PAID";
+  if (utr) order.utr = utr;
+  order.updated_at = new Date().toISOString();
+
+  const merchant =
+    state.merchants.get(order.merchant_id) ||
+    state.merchants.get(defaultMerchant.merchant_id) ||
+    defaultMerchant;
+
+  creditOrderIfPaid(order, merchant);
+  state.orders.set(orderId, order);
+  await saveStore();
+
+  const forwardResult = await forwardMerchantCallback(merchant, order);
+  await recordWebhookLog({
+    type: "admin_force_settle",
     status: 200,
     ok: true,
     order_id: orderId,
