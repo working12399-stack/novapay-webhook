@@ -1,4 +1,4 @@
-Import crypto from "crypto";
+import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
