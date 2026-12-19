@@ -559,6 +559,8 @@ app.get("/health", (_req, res) => {
     service: "novapay-webhook",
     storageEngine: USE_PG ? "postgresql" : "json_file",
     gatewayUrl: GATEWAY_URL,
+    hasGlobalWebhookSecret: Boolean(GLOBAL_WEBHOOK_SECRET),
+    hasAdminPasskey: Boolean(ADMIN_PASSKEY),
     storeFile: STORE_FILE,
     merchantsCount: state.merchants.size,
     ordersCount: state.orders.size,
@@ -906,8 +908,10 @@ app.get("/api/admin/payout-balance", requireAdmin, async (_req, res) => {
   try {
     const resp = await fetch(`${GATEWAY_URL}/api/payout/balance`, { cache: "no-store" });
     const data = await resp.json().catch(() => ({}));
+    const ok = resp.ok && data?.code === 200 && Boolean(data?.data);
     return res.status(resp.ok ? 200 : resp.status).json({
-      ok: resp.ok && data?.code === 200,
+      ok,
+      error: ok ? null : data?.message || data?.error || `Gateway HTTP ${resp.status}`,
       balance: data?.data || null,
       raw: data
     });
@@ -1956,7 +1960,7 @@ app.get("/admin", (_req, res) => {
       const data = await res.json();
       box.textContent = (res.ok && data.ok && data.balance)
         ? "Available: ₹" + (data.balance.available_balance ?? "0.00") + " | Frozen: ₹" + (data.balance.frozen_amount ?? "0.00")
-        : "Balance error: " + (data.error || "Check gateway config");
+        : "Balance error: " + (data.error || data.raw?.message || "Check gateway config");
     });
 
     document.getElementById("sendPayoutBtn").addEventListener("click", async () => {
