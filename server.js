@@ -728,10 +728,12 @@ app.post("/webhooks/novapay", async (req, res) => {
 
   if (body.event === "payout.status") {
     const providedSign = extractProvidedSignature(body, req);
-    if (
-      GLOBAL_WEBHOOK_SECRET &&
-      !verifySignatureWithSecret(body, GLOBAL_WEBHOOK_SECRET, providedSign).valid
-    ) {
+    const payoutSecret =
+      GLOBAL_WEBHOOK_SECRET ||
+      state.merchants.get(defaultMerchant.merchant_id)?.webhook_secret ||
+      "";
+
+    if (payoutSecret && !verifySignatureWithSecret(body, payoutSecret, providedSign).valid) {
       await recordWebhookLog({
         type: "inbound_payout_webhook",
         status: 401,
@@ -739,6 +741,7 @@ app.post("/webhooks/novapay", async (req, res) => {
         merchant_id: body.merchant_id || null,
         payout_id: body.payout_id || null,
         error: "Invalid payout webhook signature",
+        signing_base_string: buildBaseString(body),
         payload: body
       });
       return res.status(401).json({ ok: false, error: "Invalid webhook signature" });
