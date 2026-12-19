@@ -34,7 +34,7 @@ const GLOBAL_WEBHOOK_SECRET = (process.env.WEBHOOK_SECRET || "").trim();
 const ADMIN_PASSKEY = (process.env.ADMIN_PASSKEY || "").trim();
 const DEFAULT_UPI_ID = (process.env.DEFAULT_UPI_ID || "novopay@upi").trim();
 const MERCHANT_AUTH_SECRET = (
-  process.env.MERCHANT_AUTH_SECRET || "novopay_merchant_session_secret"
+  process.env.MERCHANT_AUTH_SECRET || crypto.randomBytes(24).toString("hex")
 ).trim();
 const GATEWAY_URL = (
   process.env.GATEWAY_URL || "https://novapay-upi-gateway.onrender.com"
@@ -70,7 +70,7 @@ const defaultMerchant = {
   callback_url: (process.env.MERCHANT_CALLBACK_URL || "").trim(),
   payment_mode: "ROTATE_ALL",
   fee_percent: 0,
-  balance: 1000,
+  balance: 0,
   active: true,
   created_at: new Date().toISOString()
 };
@@ -344,8 +344,7 @@ function signPayload(payload, secret) {
 
 function extractProvidedSignature(payload, req) {
   if (typeof payload?.sign === "string" && payload.sign.trim()) return payload.sign.trim();
-  const headerSig = String(req?.headers?.["x-webhook-signature"] || "").trim();
-  return headerSig;
+  return String(req?.headers?.["x-webhook-signature"] || "").trim();
 }
 
 function verifySignatureWithSecret(payload, secret, providedSign = "") {
@@ -415,6 +414,19 @@ async function recordWebhookLog(entry) {
     state.webhookLogs = state.webhookLogs.slice(-200);
   }
   await saveStore();
+}
+
+async function lookupGatewayPayoutMerchantId(payoutId) {
+  if (!payoutId || !GATEWAY_URL) return "";
+  try {
+    const resp = await fetch(`${GATEWAY_URL}/api/payout/${encodeURIComponent(payoutId)}`, {
+      cache: "no-store"
+    });
+    const json = await resp.json().catch(() => null);
+    return String(json?.data?.merchant_id || "").trim();
+  } catch {
+    return "";
+  }
 }
 
 function requireAdmin(req, res, next) {
@@ -716,7 +728,10 @@ app.post("/webhooks/novapay", async (req, res) => {
 
   if (body.event === "payout.status") {
     const providedSign = extractProvidedSignature(body, req);
-    if (GLOBAL_WEBHOOK_SECRET && !verifySignatureWithSecret(body, GLOBAL_WEBHOOK_SECRET, providedSign).valid) {
+    if (
+      GLOBAL_WEBHOOK_SECRET &&
+      !verifySignatureWithSecret(body, GLOBAL_WEBHOOK_SECRET, providedSign).valid
+    ) {
       await recordWebhookLog({
         type: "inbound_payout_webhook",
         status: 401,
@@ -739,9 +754,11 @@ app.post("/webhooks/novapay", async (req, res) => {
           (body.external_order_no && p.external_order_no === String(body.external_order_no))
       );
 
-    const merchantId = String(
-      body.merchant_id || existingPayout?.merchant_id || "MERCH_DEFAULT"
-    ).trim();
+    let merchantId = String(body.merchant_id || existingPayout?.merchant_id || "").trim();
+    if (!merchantId && (existingPayout?.payout_id || refId)) {
+      merchantId = await lookupGatewayPayoutMerchantId(existingPayout?.payout_id || refId);
+    }
+    if (!merchantId) merchantId = "MERCH_DEFAULT";
 
     const updatedPayout = {
       ...(existingPayout || {
@@ -756,13 +773,24 @@ app.post("/webhooks/novapay", async (req, res) => {
       }),
       merchant_id: merchantId,
       external_order_no: body.external_order_no || existingPayout?.external_order_no || "",
-      account_code: body.account_code ? String(body.account_code).toUpperCase().trim() : existingPayout?.account_code || "",
+      account_code: body.account_code
+        ? String(body.account_code).toUpperCase().trim()
+        : existingPayout?.account_code || "",
       account_number: body.account_number || existingPayout?.account_number || "",
-      amount: body.amount !== undefined ? Number(body.amount).toFixed(2) : existingPayout?.amount || "0.00",
+      amount:
+        body.amount !== undefined
+          ? Number(body.amount).toFixed(2)
+          : existingPayout?.amount || "0.00",
       fee: body.fee !== undefined ? String(body.fee) : existingPayout?.fee || "",
       status: body.status || existingPayout?.status || "PENDING",
-      is_reverse: body.is_reverse !== undefined ? Number(body.is_reverse) : existingPayout?.is_reverse || 0,
-      error_message: body.error_message !== undefined ? String(body.error_message) : existingPayout?.error_message || "",
+      is_reverse:
+        body.is_reverse !== undefined
+          ? Number(body.is_reverse)
+          : existingPayout?.is_reverse || 0,
+      error_message:
+        body.error_message !== undefined
+          ? String(body.error_message)
+          : existingPayout?.error_message || "",
       utr: body.utr || body.identifier || existingPayout?.utr || "",
       updated_at: new Date().toISOString()
     };
@@ -1727,7 +1755,7 @@ app.get("/admin", (_req, res) => {
       </div>
       <div class="grid-2" style="margin-bottom:0;">
         <div>
-          <input id="poMerchantId" type="text" placeholder="Merchant ID (default MERCH_MXRXPM2W)" value="MERCH_MXRXPM2W" />
+          <input id="poMerchantId" type="text" placeholder="Merchant ID (default MERCH_DEFAULT)" value="MERCH_DEFAULT" />
           <input id="poName" type="text" placeholder="Beneficiary Name" />
           <input id="poAccount" type="text" placeholder="Bank Account Number (9-18 digits)" />
           <input id="poIfsc" type="text" placeholder="IFSC Code (e.g. HDFC0000123)" style="text-transform:uppercase;" />
