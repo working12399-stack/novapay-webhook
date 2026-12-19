@@ -21,9 +21,7 @@ app.use((req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
-const DEFAULT_DATABASE_URL =
-  "postgresql://neondb_owner:npg_8gIDALWPGs5u@ep-icy-smoke-bdkx239c-pooler.c-8.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require";
-const DATABASE_URL = (process.env.DATABASE_URL || DEFAULT_DATABASE_URL).trim();
+const DATABASE_URL = (process.env.DATABASE_URL || "").trim();
 const USE_PG = Boolean(DATABASE_URL);
 const pgPool = USE_PG
   ? new Pool({
@@ -214,7 +212,12 @@ function hydrateFromObject(raw) {
   if (Array.isArray(raw.bankPayouts)) {
     state.bankPayouts.clear();
     for (const p of raw.bankPayouts) {
-      if (p && p.payout_id) state.bankPayouts.set(p.payout_id, p);
+      if (p && p.payout_id) {
+        state.bankPayouts.set(p.payout_id, {
+          ...p,
+          merchant_id: String(p.merchant_id || "MERCH_DEFAULT").trim()
+        });
+      }
     }
   }
   if (Array.isArray(raw.webhookLogs)) {
@@ -718,6 +721,7 @@ app.post("/webhooks/novapay", async (req, res) => {
         type: "inbound_payout_webhook",
         status: 401,
         ok: false,
+        merchant_id: body.merchant_id || null,
         payout_id: body.payout_id || null,
         error: "Invalid payout webhook signature",
         payload: body
@@ -735,6 +739,10 @@ app.post("/webhooks/novapay", async (req, res) => {
           (body.external_order_no && p.external_order_no === String(body.external_order_no))
       );
 
+    const merchantId = String(
+      body.merchant_id || existingPayout?.merchant_id || "MERCH_DEFAULT"
+    ).trim();
+
     const updatedPayout = {
       ...(existingPayout || {
         payout_id: refId || `PO_${Date.now()}`,
@@ -746,6 +754,7 @@ app.post("/webhooks/novapay", async (req, res) => {
         amount: Number(body.amount || 0).toFixed(2),
         created_at: new Date().toISOString()
       }),
+      merchant_id: merchantId,
       external_order_no: body.external_order_no || existingPayout?.external_order_no || "",
       account_code: body.account_code ? String(body.account_code).toUpperCase().trim() : existingPayout?.account_code || "",
       account_number: body.account_number || existingPayout?.account_number || "",
@@ -765,6 +774,7 @@ app.post("/webhooks/novapay", async (req, res) => {
       type: "inbound_payout_webhook",
       status: 200,
       ok: true,
+      merchant_id: merchantId,
       payout_id: updatedPayout.payout_id,
       payout_status: updatedPayout.status,
       utr: updatedPayout.utr,
@@ -882,6 +892,7 @@ app.post("/api/admin/payouts", requireAdmin, async (req, res) => {
     const accountCode = String(body.account_code || body.ifsc || "").replace(/\s+/g, "").toUpperCase().trim();
     const amountNum = Number(body.amount);
     const beneficiaryName = String(body.name || body.beneficiary_name || "Beneficiary").trim();
+    const merchantId = String(body.merchant_id || "MERCH_DEFAULT").trim();
 
     if (!/^\d{9,18}$/.test(accountNumber)) {
       return res.status(400).json({ ok: false, error: "Account number must be 9-18 digits" });
@@ -897,6 +908,7 @@ app.post("/api/admin/payouts", requireAdmin, async (req, res) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        merchant_id: merchantId,
         account_number: accountNumber,
         account_code: accountCode,
         amount: amountNum.toFixed(2),
@@ -915,6 +927,7 @@ app.post("/api/admin/payouts", requireAdmin, async (req, res) => {
         type: "admin_bank_payout_error",
         status: resp.status || 502,
         ok: false,
+        merchant_id: merchantId,
         account_number: accountNumber,
         account_code: accountCode,
         amount: amountNum.toFixed(2),
@@ -927,6 +940,7 @@ app.post("/api/admin/payouts", requireAdmin, async (req, res) => {
     const gw = data.data;
     const payoutRecord = {
       payout_id: gw.payout_id,
+      merchant_id: String(gw.merchant_id || merchantId).trim(),
       external_order_no: gw.external_order_no || "",
       merchant_order_no: gw.merchant_order_no || gw.payout_id,
       account_type: gw.account_type || "IFSC",
@@ -949,6 +963,7 @@ app.post("/api/admin/payouts", requireAdmin, async (req, res) => {
       type: "admin_bank_payout_create",
       status: 200,
       ok: true,
+      merchant_id: payoutRecord.merchant_id,
       payout_id: payoutRecord.payout_id,
       payout_status: payoutRecord.status,
       account_code: payoutRecord.account_code,
@@ -976,6 +991,7 @@ app.get("/api/admin/payouts/:payoutId/refresh", requireAdmin, async (req, res) =
     const gw = data.data;
     const updated = {
       ...existing,
+      merchant_id: String(gw.merchant_id || existing.merchant_id || "MERCH_DEFAULT").trim(),
       external_order_no: gw.external_order_no || existing.external_order_no || "",
       status: gw.status || existing.status,
       fee: gw.fee !== undefined ? String(gw.fee) : existing.fee || "",
@@ -1069,13 +1085,18 @@ app.get("/api/merchant/dashboard", requireMerchant, (req, res) => {
     .filter((w) => w.merchant_id === m.merchant_id)
     .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 
+  const merchantPayouts = Array.from(state.bankPayouts.values())
+    .filter((p) => String(p.merchant_id || "MERCH_DEFAULT").trim() === m.merchant_id)
+    .sort((a, b) => new Date(b.updated_at || b.created_at) - new Date(a.updated_at || a.created_at));
+
   return res.json({
     ok: true,
     read_only_orders: true,
     merchant: sanitizeMerchantForSelf(m),
     usdt_rate: state.usdtRate,
     orders: merchantOrders,
-    withdrawals: merchantWithdrawals
+    withdrawals: merchantWithdrawals,
+    payouts: merchantPayouts
   });
 });
 
@@ -1411,9 +1432,9 @@ app.get("/merchant", (_req, res) => {
     .mono { font-family: ui-monospace, monospace; font-size: 12px; }
     .trunc { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
     .badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-    .paid { background: rgba(16,185,129,.18); color: #34d399; }
-    .pending { background: rgba(245,158,11,.18); color: #fbbf24; }
-    .rejected, .failed { background: rgba(244,63,94,.18); color: #fb7185; }
+    .paid, .success, .settled { background: rgba(16,185,129,.18); color: #34d399; }
+    .pending, .processing { background: rgba(245,158,11,.18); color: #fbbf24; }
+    .rejected, .failed, .reversed { background: rgba(244,63,94,.18); color: #fb7185; }
     .row-flex { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .table-wrap { overflow-x: auto; }
   </style>
@@ -1482,10 +1503,23 @@ app.get("/merchant", (_req, res) => {
       </div>
 
       <div class="card">
+        <div class="row-flex" style="justify-content:space-between; margin-bottom:10px;">
+          <h2 style="margin:0; font-size:15px;">Bank Payouts</h2>
+          <input id="poSearch" type="text" placeholder="Search Payout ID, Account, IFSC, UTR..." style="max-width:300px; margin:0;" />
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Payout ID</th><th>Account / IFSC</th><th>Amount</th><th>UTR</th><th>Status</th></tr></thead>
+            <tbody id="poBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
         <h2 style="margin:0 0 10px; font-size:15px;">Webhook Delivery Logs</h2>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Time</th><th>Order ID</th><th>HTTP</th><th>Result</th></tr></thead>
+            <thead><tr><th>Time</th><th>Order / Payout ID</th><th>HTTP</th><th>Result</th></tr></thead>
             <tbody id="whBody"></tbody>
           </table>
         </div>
@@ -1498,6 +1532,7 @@ app.get("/merchant", (_req, res) => {
     let realApiKey = "";
     let keyRevealed = false;
     let allOrders = [];
+    let allPayouts = [];
 
     function getToken() { return localStorage.getItem(TOKEN_KEY) || ""; }
     function setToken(t) { if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY); }
@@ -1525,6 +1560,30 @@ app.get("/merchant", (_req, res) => {
         : '<tr><td colspan="4">No orders matching filter.</td></tr>';
     }
 
+    function renderPayouts() {
+      const q = (document.getElementById("poSearch").value || "").trim().toLowerCase();
+      const filtered = allPayouts.filter(p =>
+        !q ||
+        String(p.payout_id || "").toLowerCase().includes(q) ||
+        String(p.merchant_order_no || "").toLowerCase().includes(q) ||
+        String(p.account_number || "").toLowerCase().includes(q) ||
+        String(p.account_code || "").toLowerCase().includes(q) ||
+        String(p.utr || "").toLowerCase().includes(q)
+      );
+      document.getElementById("poBody").innerHTML = filtered.length
+        ? filtered.map(p => {
+            const st = String(p.status || "PENDING").toUpperCase();
+            return '<tr>' +
+              '<td class="mono">' + p.payout_id + (p.merchant_order_no ? '<br/><span style="color:#94a3b8;">' + p.merchant_order_no + '</span>' : '') + '</td>' +
+              '<td class="mono">' + (p.account_number || "-") + '<br/><span style="color:#38bdf8;">' + (p.account_code || "-") + '</span></td>' +
+              '<td>₹' + Number(p.amount || 0).toFixed(2) + '</td>' +
+              '<td class="mono">' + (p.utr || "-") + '</td>' +
+              '<td><span class="badge ' + st.toLowerCase() + '">' + st + '</span></td>' +
+            '</tr>';
+          }).join("")
+        : '<tr><td colspan="5">No bank payouts for this merchant yet.</td></tr>';
+    }
+
     async function loadDashboard() {
       const token = getToken();
       if (!token) {
@@ -1546,6 +1605,7 @@ app.get("/merchant", (_req, res) => {
       const rate = Number(data.usdt_rate || 94);
       realApiKey = m.api_key || "";
       allOrders = data.orders || [];
+      allPayouts = data.payouts || [];
 
       document.getElementById("loginBox").style.display = "none";
       document.getElementById("dashBox").style.display = "block";
@@ -1562,19 +1622,21 @@ app.get("/merchant", (_req, res) => {
       document.getElementById("mFee").textContent = Number(m.fee_percent || 0) + "%";
       renderKey();
       renderOrders();
+      renderPayouts();
 
       document.getElementById("whBody").innerHTML = (whData.logs || []).length
         ? whData.logs.map(l =>
             '<tr><td class="mono">' + new Date(l.timestamp).toLocaleTimeString() + '</td>' +
-            '<td class="mono">' + (l.order_id || "-") + '</td>' +
+            '<td class="mono">' + (l.order_id || l.payout_id || "-") + '</td>' +
             '<td><span class="badge ' + (l.ok ? 'paid' : 'failed') + '">' + l.status + '</span></td>' +
-            '<td class="mono">' + (l.error || (l.newly_credited ? 'Credited' : 'Recorded')) + '</td></tr>'
+            '<td class="mono">' + (l.error || l.payout_status || (l.newly_credited ? 'Credited' : 'Recorded')) + '</td></tr>'
           ).join("")
         : '<tr><td colspan="4">No webhook logs yet.</td></tr>';
     }
 
     document.getElementById("toggleKeyBtn").addEventListener("click", () => { keyRevealed = !keyRevealed; renderKey(); });
     document.getElementById("ordSearch").addEventListener("input", renderOrders);
+    document.getElementById("poSearch").addEventListener("input", renderPayouts);
     document.getElementById("loginBtn").addEventListener("click", async () => {
       const login_id = document.getElementById("loginId").value.trim();
       const password = document.getElementById("loginPass").value;
@@ -1665,6 +1727,7 @@ app.get("/admin", (_req, res) => {
       </div>
       <div class="grid-2" style="margin-bottom:0;">
         <div>
+          <input id="poMerchantId" type="text" placeholder="Merchant ID (default MERCH_MXRXPM2W)" value="MERCH_MXRXPM2W" />
           <input id="poName" type="text" placeholder="Beneficiary Name" />
           <input id="poAccount" type="text" placeholder="Bank Account Number (9-18 digits)" />
           <input id="poIfsc" type="text" placeholder="IFSC Code (e.g. HDFC0000123)" style="text-transform:uppercase;" />
@@ -1813,7 +1876,7 @@ app.get("/admin", (_req, res) => {
         const st = String(p.status || "PENDING").toUpperCase();
         const cls = st === "SUCCESS" ? "success" : (st === "FAILED" || st === "REVERSED" ? "failed" : "pending");
         return '<tr>' +
-          '<td><strong class="mono">' + p.payout_id + '</strong><br/><span style="color:#94a3b8;">' + (p.name || "") + '</span></td>' +
+          '<td><strong class="mono">' + p.payout_id + '</strong><br/><span class="mono" style="color:#94a3b8;">' + (p.merchant_id || "MERCH_DEFAULT") + '</span></td>' +
           '<td class="mono">' + (p.account_number || "") + '<br/><span style="color:#38bdf8;">' + (p.account_code || "") + '</span></td>' +
           '<td><strong>₹' + Number(p.amount || 0).toFixed(2) + '</strong></td>' +
           '<td><span class="badge ' + cls + '">' + st + '</span>' + (p.utr ? '<br/><span class="mono">UTR: ' + p.utr + '</span>' : '') + '</td>' +
@@ -1870,6 +1933,7 @@ app.get("/admin", (_req, res) => {
       msgEl.style.color = "#94a3b8";
       msgEl.textContent = "Submitting payout...";
       const payload = {
+        merchant_id: (document.getElementById("poMerchantId").value || "MERCH_DEFAULT").trim(),
         name: document.getElementById("poName").value.trim(),
         account_number: document.getElementById("poAccount").value.trim(),
         account_code: document.getElementById("poIfsc").value.trim().toUpperCase(),
